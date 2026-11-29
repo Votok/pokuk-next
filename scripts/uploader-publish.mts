@@ -1,7 +1,34 @@
 import { readFile } from "node:fs/promises";
-import path from "node:path";
-import { preview, publicationOptions, scan, type Original } from "./uploader-preview.mts";
-import { digest } from "./uploader-storage.mts";
+import {
+  catalogWithChanges,
+  containsChanges,
+  inputHash,
+  planApproval,
+  planPath,
+  readPlan,
+  savePlan,
+} from "./uploader-plan.mts";
+import {
+  publicationContext,
+  publicationOptions,
+  reviewPublication,
+  scan,
+  trustedDigests,
+  type Original,
+} from "./uploader-preview.mts";
+import { digest, type Observation } from "./uploader-storage.mts";
+
+function createsOriginal(photo: Original) {
+  return photo.action === "create" || photo.action === "restore";
+}
+
+function matchesOriginal(observed: Observation, photo: Original) {
+  return (
+    observed.state === "verified" &&
+    observed.sha256 === photo.sha256 &&
+    (!createsOriginal(photo) || observed.owned)
+  );
+}
 
 async function publish(
   source: string,
@@ -10,88 +37,95 @@ async function publish(
   approval: string,
   options: ReturnType<typeof publicationOptions>,
 ) {
-  const { report, storage, paths, catalog, fresh, snapshotHash } = await preview(
-    source,
-    snapshotPath,
-    options,
-  );
+  const context = await publicationContext(source, snapshotPath, options);
+  const { storage, revision, published, paths, catalog } = context;
+  const file = planPath(snapshotPath, approval);
+  let plan = await readPlan(file, approval);
+  if (!plan) {
+    const { plans } = await reviewPublication(context);
+    plan = plans.find((candidate) => planApproval(candidate) === approval);
+    if (!plan || exceptionApproval !== (plan.kind !== "batch")) throw new Error("Approval changed");
 
-  const exception = exceptionApproval
-    ? report.exceptions.find((plan) => plan.approval === approval)
-    : undefined;
-  if (exceptionApproval ? !exception : report.approval !== approval)
+    await savePlan(file, plan);
+  }
+
+  const { changes, originals, kind, inputs } = plan;
+  if (
+    exceptionApproval !== (kind !== "batch") ||
+    plan.target !== storage.target ||
+    inputs !== inputHash(context)
+  )
     throw new Error("Approval changed");
 
-  const originals =
-    exception?.originals ??
-    report.additions.flatMap((entry) =>
-      entry.photos.map<Original>((photo) => ({ ...photo, action: "create" })),
-    );
+  const result = { published: changes.map(({ year, name }) => ({ year, name })) };
 
-  for (const photo of originals) {
-    const file = paths.get(photo.inputKey ?? photo.key);
-    if (!file) throw new Error("Missing input");
-
-    const bytes = await readFile(file);
-    if (digest(bytes) !== photo.sha256) throw new Error("Input changed");
-    if (photo.action === "create" || photo.action === "restore")
-      await storage.createOriginal(photo.key, bytes);
-  }
-
-  for (const photo of originals) {
-    const observed = await storage.original(photo.key, true);
-    if (observed.state !== "verified" || observed.sha256 !== photo.sha256)
-      throw new Error("Original verification failed");
-  }
-
-  const current = await scan(source, storage.base, new Map());
-  if (JSON.stringify(current) !== JSON.stringify(fresh)) throw new Error("Input changed");
-
-  if (digest(await readFile(snapshotPath)) !== snapshotHash) throw new Error("Snapshot changed");
-
-  if (exception?.kind === "restore") {
-    if ((await storage.catalog()).revision !== report.revision) throw new Error("Catalog changed");
-    return { restored: exception.originals.map(({ key, original }) => ({ key, original })) };
-  }
-
-  const changes = exception ? [exception.after] : report.additions;
-  for (const entry of changes) {
-    const years = catalog.Years.filter((row) => row.Year === entry.year);
-    const album = years
-      .flatMap((row) => row.GalleryEvents)
-      .find((event) => event.Name === entry.name);
-
-    const files = entry.photos.map((photo) => {
-      const prior = album?.Files.find((file) => file.AzureLikeFileName === photo.key);
-      if (prior) return prior;
-
-      const file = paths.get(photo.key);
-      if (!file) throw new Error("Missing input");
-      return {
-        FileName: path.basename(file),
-        AzureLikeFileName: photo.key,
-        AzureFullUlr: photo.original,
-      };
-    });
-
-    if (album) {
-      album.FriendlyName = entry.title;
-      album.Files = files;
-    } else {
-      const newAlbum = { Name: entry.name, FriendlyName: entry.title, Files: files };
-      if (years.length) years[0].GalleryEvents.push(newAlbum);
-      else catalog.Years.push({ Year: entry.year, GalleryEvents: [newAlbum] });
+  async function verifyOriginals() {
+    for (const photo of originals) {
+      if (!matchesOriginal(await storage.original(photo.key, true, approval), photo))
+        throw new Error("Original verification failed");
     }
   }
 
-  await storage.replaceCatalog(report.revision, Buffer.from(JSON.stringify(catalog)));
-  return { published: changes.map(({ year, name }) => ({ year, name })) };
+  async function verifyInputs() {
+    const fresh = await scan(source, storage.base, new Map());
+    const snapshotHash = digest(await readFile(snapshotPath));
+    const digests = await trustedDigests(options.digestsPath);
+    if (inputHash({ fresh, snapshotHash, digests, options }) !== inputs)
+      throw new Error("Input changed");
+  }
+
+  if (revision !== plan.revision) {
+    if (kind === "restore" || !containsChanges(published, changes))
+      throw new Error("Catalog changed");
+    await verifyOriginals();
+    await verifyInputs();
+    if ((await storage.catalog()).revision !== revision) throw new Error("Catalog changed");
+    return result;
+  }
+
+  const nextCatalog = kind === "restore" ? null : catalogWithChanges(catalog, changes, paths);
+  for (const photo of originals) {
+    if (!createsOriginal(photo)) continue;
+
+    const observed = await storage.original(photo.key, true, approval);
+    if (matchesOriginal(observed, photo)) continue;
+    if (observed.state !== "missing") throw new Error("Original requires separate review");
+
+    const sourceFile = paths.get(photo.inputKey ?? photo.key);
+    if (!sourceFile) throw new Error("Missing input");
+
+    const bytes = await readFile(sourceFile);
+    if (digest(bytes) !== photo.sha256) throw new Error("Input changed");
+    await storage.createOriginal(photo.key, bytes, approval);
+  }
+
+  await verifyOriginals();
+  await verifyInputs();
+
+  if (!nextCatalog) {
+    if ((await storage.catalog()).revision !== revision) throw new Error("Catalog changed");
+    return { restored: originals.map(({ key, original }) => ({ key, original })) };
+  }
+
+  try {
+    await storage.replaceCatalog(revision, nextCatalog);
+  } catch (error) {
+    const current = await storage.catalog();
+    if (current.revision === revision || !current.bytes.equals(nextCatalog)) throw error;
+  }
+  return result;
 }
 
 try {
   const [source, snapshot, option, approval, ...extra] = process.argv.slice(2);
-  if (!source || !snapshot || !["--approve", "--approve-exception"].includes(option) || !approval)
+  if (
+    !source ||
+    !snapshot ||
+    !["--approve", "--approve-exception"].includes(option) ||
+    !/^[a-f0-9]{64}$/.test(approval ?? "")
+  )
     throw new Error("Invalid arguments");
+
   console.log(
     JSON.stringify(
       await publish(
@@ -107,7 +141,7 @@ try {
   );
 } catch {
   console.error(
-    "Publication could not be confirmed. Review a fresh preview and the published catalog.",
+    "Publication could not be confirmed. Retry the same command after an interruption. Review a fresh preview if inputs or the published catalog changed.",
   );
   process.exitCode = 1;
 }

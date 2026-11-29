@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -258,6 +258,7 @@ test("a competing catalog revision wins after the batch originals are uploaded a
   let revision = '"reviewed"';
   const competing = '{"Years":[{"Year":2033,"GalleryEvents":[]}]}';
   const originals = new Map();
+  const owners = new Map();
   const verified = [];
   const catalogConditions = [];
   const endpoint = await serveLocally(t, async (request, response) => {
@@ -276,6 +277,7 @@ test("a competing catalog revision wins after the batch originals are uploaded a
       } else {
         assert.equal(request.headers["if-none-match"], "*");
         originals.set(key, Buffer.concat(chunks));
+        owners.set(key, request.headers["x-ms-meta-uploaderapproval"]);
         catalog = competing;
         revision = '"competing"';
       }
@@ -289,6 +291,7 @@ test("a competing catalog revision wins after the batch originals are uploaded a
     }
     if (!isCatalog && request.method === "GET") verified.push(key);
     const headers = { etag: revision, "content-length": bytes.length };
+    if (owners.has(key)) headers["x-ms-meta-uploaderapproval"] = owners.get(key);
     if (request.headers["x-ms-range"])
       response.writeHead(206, {
         ...headers,
@@ -328,18 +331,13 @@ test("a local photo with a key the catalog cannot read is withheld", async (t) =
   assert.equal(report.findings[0].kind, "invalid-original-key");
 });
 
-test("an interruption after the first original leaves the full batch unpublished", async (t) => {
-  const { event, preview, source, snapshot, remote, empty } = await setup(t);
-  await event("Forest", [["tree.jpg", "tree"]]);
-  await event("River", [["bank.jpg", "bank"]]);
-  const { approval } = JSON.parse(preview().stdout);
-  const first = path.join(remote, "originals/2031_Forest_tree.jpg");
-  const result = spawnSync(
+function restrictedPublish({ source, snapshot, remote }, approval, ...writable) {
+  return spawnSync(
     process.execPath,
     [
       "--permission",
       "--allow-fs-read=*",
-      "--allow-fs-write=" + first,
+      ...writable.map((file) => "--allow-fs-write=" + file),
       "scripts/uploader-publish.mts",
       source,
       snapshot,
@@ -348,9 +346,65 @@ test("an interruption after the first original leaves the full batch unpublished
     ],
     { env: { ...process.env, GALLERY_FIXTURE_DIR: remote }, encoding: "utf8" },
   );
+}
+
+async function interruptBatch(fixture) {
+  const { event, preview, source, remote } = fixture;
+  await event("Forest", [["tree.jpg", "tree"]]);
+  await event("River", [["bank.jpg", "bank"]]);
+  const { approval } = JSON.parse(preview().stdout);
+  const first = path.join(remote, "originals/2031_Forest_tree.jpg");
+  const proofs = path.join(remote, "publication-originals");
+  await mkdir(proofs);
+  const result = restrictedPublish(fixture, approval, first, source, proofs);
   assert.equal(result.status, 1);
   assert.equal(await readFile(first, "utf8"), "tree");
+  return { approval, first };
+}
+
+test("the same approval resumes an interrupted batch and preserves the older original link", async (t) => {
+  const fixture = await setup(t);
+  const { publish, remote } = fixture;
+  const catalogPath = path.join(remote, "catalog.json");
+  const oldLink = "/originals/archive.jpg";
+  await writeFile(path.join(remote, oldLink), "older photo");
+  const originalBytes = await readFile(path.join(remote, oldLink));
+  const prior = {
+    Name: "Prior",
+    FriendlyName: "Earlier",
+    Files: [{ AzureLikeFileName: "archive.jpg", AzureFullUlr: oldLink }],
+  };
+  await writeFile(catalogPath, JSON.stringify({ Years: [{ Year: 2031, GalleryEvents: [prior] }] }));
+  const { approval } = await interruptBatch(fixture);
+  const interrupted = JSON.parse(await readFile(catalogPath));
+  assert.deepEqual(interrupted.Years[0].GalleryEvents, [prior]);
+
+  const resumed = publish(approval);
+  assert.equal(resumed.status, 0, resumed.stderr);
+  const published = JSON.parse(await readFile(catalogPath));
+  const [old, forest, river] = published.Years[0].GalleryEvents;
+  assert.deepEqual([old.Name, forest.Name, river.Name], ["Prior", "Forest", "River"]);
+  assert.equal(old.Files[0].AzureFullUlr, oldLink);
+  assert.deepEqual(await readFile(path.join(remote, old.Files[0].AzureFullUlr)), originalBytes);
+
+  const confirmed = restrictedPublish(fixture, approval);
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  assert.deepEqual(JSON.parse(confirmed.stdout), JSON.parse(resumed.stdout));
+});
+
+test("the saved approval cannot reuse identical bytes without proof of creation", async (t) => {
+  const fixture = await setup(t);
+  const { approval, first } = await interruptBatch(fixture);
+  const replacement = first + ".replacement";
+  await writeFile(replacement, "tree");
+  await rename(replacement, first);
+
+  const { empty, preview, publish, remote } = fixture;
+  assert.equal(publish(approval).status, 1);
   assert.equal(await readFile(path.join(remote, "catalog.json"), "utf8"), empty);
+  const report = JSON.parse(preview().stdout);
+  assert.equal(report.exceptions[0].originals[0].action, "reuse");
+  assert.notEqual(report.exceptions[0].approval, approval);
 });
 
 test("a possible rename and identical unreferenced original require explicit approval", async (t) => {

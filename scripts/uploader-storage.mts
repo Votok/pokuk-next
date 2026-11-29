@@ -1,11 +1,12 @@
-import { createHash } from "node:crypto";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { link, mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DefaultAzureCredential } from "@azure/identity";
 import { BlobServiceClient, RestError } from "@azure/storage-blob";
 
 export type Observation =
-  { state: "verified"; sha256: string } | { state: "present" | "missing" | "unknown" };
+  | { state: "verified"; sha256: string; owned: boolean }
+  | { state: "present" | "missing" | "unknown" };
 
 export function digest(bytes: Buffer) {
   return createHash("sha256").update(bytes).digest("hex");
@@ -19,13 +20,33 @@ function required(name: string) {
 
 export function uploaderStorage() {
   const dir = process.env.GALLERY_FIXTURE_DIR;
-  if (dir)
+  if (dir) {
+    const proofs = path.join(dir, "publication-originals");
+
+    function stagedOriginal(key: string, approval: string) {
+      return path.join(proofs, approval, digest(Buffer.from(key)));
+    }
+
     return {
       target: path.resolve(dir),
       base: "/originals/",
 
-      async createOriginal(key: string, bytes: Buffer) {
-        await writeFile(path.join(dir, "originals", key), bytes, { flag: "wx" });
+      async createOriginal(key: string, bytes: Buffer, approval: string) {
+        const staged = stagedOriginal(key, approval);
+        await mkdir(path.dirname(staged), { recursive: true });
+        const pending = staged + "." + randomUUID();
+        try {
+          await writeFile(pending, bytes, { flag: "wx" });
+          await link(pending, staged).catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== "EEXIST") throw error;
+          });
+        } finally {
+          await rm(pending, { force: true });
+        }
+        if (!(await readFile(staged)).equals(bytes)) throw new Error("Staged original changed");
+
+        // A create-only hard link keeps proof of ownership tied to the actual file.
+        await link(staged, path.join(dir, "originals", key));
       },
 
       async replaceCatalog(revision: string, bytes: Buffer) {
@@ -47,11 +68,23 @@ export function uploaderStorage() {
         return { bytes, revision: digest(bytes) };
       },
 
-      async original(key: string, compare: boolean): Promise<Observation> {
+      async original(key: string, compare: boolean, approval?: string): Promise<Observation> {
         const file = path.join(dir, "originals", key);
         try {
-          if (compare) return { state: "verified", sha256: digest(await readFile(file)) };
-          return { state: (await stat(file)).isFile() ? "present" : "unknown" };
+          if (!compare) return { state: (await stat(file)).isFile() ? "present" : "unknown" };
+
+          const original = await open(file, "r");
+          try {
+            const sha256 = digest(await original.readFile());
+            const actual = await original.stat({ bigint: true });
+            const staged = approval
+              ? await stat(stagedOriginal(key, approval), { bigint: true }).catch(() => undefined)
+              : undefined;
+            const owned = staged?.dev === actual.dev && staged.ino === actual.ino;
+            return { state: "verified", sha256, owned };
+          } finally {
+            await original.close();
+          }
         } catch (error) {
           return {
             state: (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unknown",
@@ -59,6 +92,7 @@ export function uploaderStorage() {
         }
       },
     };
+  }
 
   const account = process.env.GALLERY_STORAGE_ACCOUNT_URL;
   const service = account
@@ -72,10 +106,11 @@ export function uploaderStorage() {
       .href,
     base: base.href + "/",
 
-    async createOriginal(key: string, bytes: Buffer) {
+    async createOriginal(key: string, bytes: Buffer, approval: string) {
       await container.getBlockBlobClient(key).uploadData(bytes, {
         conditions: { ifNoneMatch: "*" },
         blobHTTPHeaders: { blobContentType: "image/jpeg" },
+        metadata: { uploaderapproval: approval },
       });
     },
 
@@ -94,12 +129,23 @@ export function uploaderStorage() {
       return { bytes: Buffer.concat(chunks), revision: response.etag };
     },
 
-    async original(key: string, compare: boolean): Promise<Observation> {
+    async original(key: string, compare: boolean, approval?: string): Promise<Observation> {
       const blob = container.getBlobClient(key);
       try {
-        if (compare) return { state: "verified", sha256: digest(await blob.downloadToBuffer()) };
-        await blob.getProperties();
-        return { state: "present" };
+        if (!compare) {
+          await blob.getProperties();
+          return { state: "present" };
+        }
+
+        const response = await blob.download();
+        if (!response.readableStreamBody) return { state: "unknown" };
+        const hash = createHash("sha256");
+        for await (const chunk of response.readableStreamBody) hash.update(chunk);
+        return {
+          state: "verified",
+          sha256: hash.digest("hex"),
+          owned: approval !== undefined && response.metadata?.uploaderapproval === approval,
+        };
       } catch (error) {
         return {
           state:

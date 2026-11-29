@@ -1,11 +1,12 @@
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
+import { makePlan, planApproval } from "./uploader-plan.mts";
 import { digest, uploaderStorage, type Observation } from "./uploader-storage.mts";
 
 type Photo = { key: string; original: string };
 type ScannedPhoto = Photo & { sha256: string };
-type Event<P extends Photo = Photo> = {
+export type Event<P extends Photo = Photo> = {
   year: number;
   name: string;
   title: string;
@@ -83,7 +84,7 @@ export function publicationOptions(args: string[]) {
   };
 }
 
-async function trustedDigests(filename: string | undefined) {
+export async function trustedDigests(filename: string | undefined) {
   const result = new Map<string, string>();
   if (!filename) return result;
 
@@ -102,9 +103,9 @@ async function trustedDigests(filename: string | undefined) {
 
 type CatalogFile = { AzureLikeFileName: string; AzureFullUlr: string; FileName?: string };
 type CatalogAlbum = { Name: string; FriendlyName: string; Files: CatalogFile[] };
-type Catalog = { Years: { Year: number; GalleryEvents: CatalogAlbum[] }[] };
+export type Catalog = { Years: { Year: number; GalleryEvents: CatalogAlbum[] }[] };
 
-function parseCatalog(bytes: Buffer): { catalog: Catalog; events: Event[] } {
+export function parseCatalog(bytes: Buffer): { catalog: Catalog; events: Event[] } {
   const result: Event[] = [];
   const catalog = JSON.parse(bytes.toString("utf8").replace(/^\uFEFF/, ""));
   if (!Array.isArray(catalog.Years)) throw new Error("Invalid catalog");
@@ -418,7 +419,7 @@ async function compare(
   return { additions, findings, exceptions };
 }
 
-export async function preview(
+export async function publicationContext(
   source: string,
   snapshotPath: string,
   options: ReturnType<typeof publicationOptions>,
@@ -431,6 +432,24 @@ export async function preview(
   const snapshotHash = digest(snapshotBytes);
   const { events: snapshot } = parseCatalog(snapshotBytes);
   const fresh = await scan(source, storage.base, paths);
+  const digests = await trustedDigests(options.digestsPath);
+
+  return {
+    storage,
+    revision: baseline.revision,
+    catalog,
+    published,
+    paths,
+    fresh,
+    snapshot,
+    snapshotHash,
+    digests,
+    options,
+  };
+}
+
+export async function reviewPublication(context: Awaited<ReturnType<typeof publicationContext>>) {
+  const { storage, revision, fresh, snapshot, published, digests, options } = context;
   const snapshotChanges = [];
   for (const entry of fresh) {
     const prior = snapshot.find((other) => identity(other) === identity(entry));
@@ -442,7 +461,6 @@ export async function preview(
       snapshotChanges.push({ snapshot: prior, scan: null });
   }
 
-  const digests = await trustedDigests(options.digestsPath);
   const { exceptions, ...comparison } = await compare(
     fresh,
     snapshot,
@@ -452,28 +470,35 @@ export async function preview(
     options.replaceMembership,
   );
   const report = {
-    revision: baseline.revision,
+    revision,
     snapshotChanges,
     ...comparison,
   };
-  const approval = report.additions.length
-    ? digest(Buffer.from(JSON.stringify([storage.target, snapshotHash, fresh, report])))
-    : null;
-  const exceptionPlans = exceptions.map((exception) => ({
-    ...exception,
-    approval: digest(
-      Buffer.from(
-        JSON.stringify([storage.target, baseline.revision, snapshotHash, fresh, exception]),
-      ),
-    ),
-  }));
+  const batch = report.additions.length
+    ? makePlan(
+        context,
+        "batch",
+        report.additions,
+        report.additions.flatMap((entry) =>
+          entry.photos.map<Original>((photo) => ({ ...photo, action: "create" })),
+        ),
+        report,
+      )
+    : undefined;
+  const exceptionPlans = exceptions.map((exception) =>
+    makePlan(context, exception.kind, [exception.after], exception.originals, exception),
+  );
+
   return {
-    report: { ...report, approval, exceptions: exceptionPlans },
-    storage,
-    paths,
-    catalog,
-    fresh,
-    snapshotHash,
+    report: {
+      ...report,
+      approval: batch ? planApproval(batch) : null,
+      exceptions: exceptions.map((exception, index) => ({
+        ...exception,
+        approval: planApproval(exceptionPlans[index]),
+      })),
+    },
+    plans: batch ? [batch, ...exceptionPlans] : exceptionPlans,
   };
 }
 
@@ -482,7 +507,15 @@ if (import.meta.main) {
     const [source, snapshot, ...extra] = process.argv.slice(2);
     if (!source || !snapshot) throw new Error("Invalid arguments");
     console.log(
-      JSON.stringify((await preview(source, snapshot, publicationOptions(extra))).report, null, 2),
+      JSON.stringify(
+        (
+          await reviewPublication(
+            await publicationContext(source, snapshot, publicationOptions(extra)),
+          )
+        ).report,
+        null,
+        2,
+      ),
     );
   } catch {
     console.error(
