@@ -111,3 +111,25 @@ failure. Keep Azure write access with the .NET uploader until the handoff in iss
 Local fixture publishers coordinate catalog replacement through `catalog.json.lock`. Run fixture
 resets and manual edits while publishers are stopped. If a process dies while holding the lock,
 confirm all fixture publishers have stopped before removing the leftover lock directory.
+
+### Approve a publication exception
+
+The preview's `exceptions` list provides a separate approval for each reported operation. Review
+the exact event before and after, including the ordered photos and cover, and check each original
+action. Approving a possible rename confirms that the scanned event should be published under
+its new identity while the previous event stays published. An edit can remove photos from the
+event's listing while preserving the blobs and their direct URLs. If an original slated for
+removal is missing or unreadable, resolve its link before approving the edit. Reuse requires the stored
+original and the local photo to have matching SHA-256 digests.
+
+To repair a broken original, supply `--original-digests <trusted.json>` to the preview. The file
+is a JSON object mapping the decoded published blob key to its lowercase SHA-256 digest. Use
+digests recorded from known-good originals or independently authenticated copies. A digest
+generated from the proposed replacement alone cannot establish the original's identity. The
+preview offers a repair when a scanned photo matches the trusted digest and the published key is
+missing. The repair restores that key without changing the catalog.
+
+Apply the selected exception with
+`npm run uploader:publish -- <event-folder-root> <scan-snapshot.json> --approve-exception <approval>`.
+For a repair, also pass the same `--original-digests <trusted.json>` option. Preview again after
+applying each exception to review any remaining operations against the current state.
