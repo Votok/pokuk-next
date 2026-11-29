@@ -75,6 +75,46 @@ During an outage, **Zkusit znovu** is an HTML link that opens the same page agai
 
 In the Network panel, filter for `/previews/` and open an event. The tile markup reserves space before its image loads, and the browser requests `/previews/small/` as tiles approach the viewport. Open a tile to request `/previews/screen/`. Both URLs reach the same App Router handler, which reads the saved size or generates it on first use. Restart the app and open the same preview URL in a fresh browser session. The server can use the saved image even though the browser's cache is empty.
 
+## TypeScript uploader
+
+### Try a publication locally
+
+Use Node.js 24 and run the following from the repository root. The demo uses
+generated photos and local storage. Production write access stays with the .NET
+uploader until the handoff.
+
+1. Create a disposable published gallery and a folder for one new event.
+
+   ```sh
+   demo_dir=$(mktemp -d)
+   export GALLERY_FIXTURE_DIR="$demo_dir/published"
+   npm run fixture
+   mkdir -p "$demo_dir/source/20310404River"
+   touch "$demo_dir/source/20310404River/00River walk.txt"
+   cp "$GALLERY_FIXTURE_DIR/originals/Azurová.jpg" "$demo_dir/source/20310404River/01-bank.jpg"
+   printf '%s\n' '{"Years":[]}' > "$demo_dir/scan-snapshot.json"
+   ```
+
+2. Preview the scan. Check the event, cover, ordered photos, original URLs and
+   findings. The top-level `approval` covers the whole `additions` list.
+
+   ```sh
+   npm run uploader:preview -- "$demo_dir/source" "$demo_dir/scan-snapshot.json"
+   ```
+
+3. Copy the approval value from the preview and use it in place of
+   `PASTE_APPROVAL_HERE`. The CLI verifies the originals before updating the
+   catalog. Run preview again to confirm that River is already published.
+
+   ```sh
+   npm run uploader:publish -- "$demo_dir/source" "$demo_dir/scan-snapshot.json" --approve PASTE_APPROVAL_HERE
+   npm run uploader:preview -- "$demo_dir/source" "$demo_dir/scan-snapshot.json"
+   ```
+
+The same preview can compare a real folder and its .NET scan snapshot with a
+published catalog using read-only access. Retry under the original approval
+and the production writer handoff are still tracked in #34 and #36.
+
 ### Preview uploader additions
 
 With Node.js 24, run `npm run uploader:preview -- <event-folder-root> <scan-snapshot.json>`.
@@ -117,10 +157,12 @@ confirm all fixture publishers have stopped before removing the leftover lock di
 The preview's `exceptions` list provides a separate approval for each reported operation. Review
 the exact event before and after, including the ordered photos and cover, and check each original
 action. Approving a possible rename confirms that the scanned event should be published under
-its new identity while the previous event stays published. An edit can remove photos from the
-event's listing while preserving the blobs and their direct URLs. If an original slated for
-removal is missing or unreadable, resolve its link before approving the edit. Reuse requires the stored
-original and the local photo to have matching SHA-256 digests.
+its new identity while the previous event stays published. By default, an edit with photos
+absent locally keeps the published order and adds any new photos at the end. To deliberately
+remove photos from the listing, pass `--replace-membership` to preview and publish and review
+the resulting sequence. The blobs and direct links stay in place. If an original slated for
+removal is missing or unreadable, resolve its link before approving the edit. Reuse a stored
+original only for the same logical photo, after the CLI verifies matching SHA-256 digests.
 
 To repair a broken original, supply `--original-digests <trusted.json>` to the preview. The file
 is a JSON object mapping the decoded published blob key to its lowercase SHA-256 digest. Use

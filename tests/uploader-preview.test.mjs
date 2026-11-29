@@ -111,7 +111,7 @@ test("preview withholds collisions, renames, edits, occupied and unreadable keys
   await writeFile(path.join(remote, "originals", "2031_Occupied_orphan.jpg"), "local");
   await mkdir(path.join(remote, "originals", "2031_Unknown_bad.jpg"));
 
-  const run = preview();
+  const run = preview("--replace-membership");
   assert.equal(run.status, 0, run.stderr);
   const report = JSON.parse(run.stdout);
   assert.deepEqual(
@@ -386,6 +386,35 @@ test("a possible rename and identical unreferenced original require explicit app
   assert.equal(albums.length, 2);
 });
 
+test("matching bytes cannot reuse an occupied key attributed to another event in the snapshot", async (t) => {
+  const { event, preview, remote, snapshot } = await setup(t);
+  const key = "2031_River_Walk_01.jpg";
+  await writeFile(path.join(remote, "originals", key), "same");
+  await writeFile(
+    snapshot,
+    JSON.stringify({
+      Years: [
+        {
+          Year: 2031,
+          GalleryEvents: [
+            {
+              Name: "River_Walk",
+              FriendlyName: "Walk",
+              Files: [{ AzureLikeFileName: key, AzureFullUlr: "/originals/" + key }],
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  await event("River", [["Walk_01.jpg", "same"]]);
+
+  const report = JSON.parse(preview().stdout);
+  assert.equal(report.approval, null);
+  assert.deepEqual(report.exceptions, []);
+  assert.ok(report.findings.some((item) => item.kind === "key-collision" && item.key === key));
+});
+
 test("an explicit edit updates title, membership, order and cover while preserving original links", async (t) => {
   const { event, preview, publish, approveException, remote } = await setup(t);
   const originals = path.join(remote, "originals");
@@ -409,8 +438,15 @@ test("an explicit edit updates title, membership, order and cover while preservi
     ["a.jpg", "new cover"],
   ]);
 
-  const report = JSON.parse(preview().stdout);
-  const [plan] = report.exceptions;
+  const [partialPlan] = JSON.parse(preview().stdout).exceptions;
+  assert.equal(partialPlan.after.title, "Park title");
+  assert.equal(partialPlan.after.cover, cover.AzureLikeFileName);
+  assert.deepEqual(
+    partialPlan.after.photos.map(({ key }) => key),
+    [cover.AzureLikeFileName, remove.AzureLikeFileName, "2031_Park_a.jpg"],
+  );
+  const options = ["--replace-membership"];
+  const [plan] = JSON.parse(preview(...options).stdout).exceptions;
   assert.equal(plan.before.title, "Old title");
   assert.equal(plan.before.cover, cover.AzureLikeFileName);
   assert.equal(plan.after.title, "Park title");
@@ -420,9 +456,10 @@ test("an explicit edit updates title, membership, order and cover while preservi
     ["/originals/2031_Park_a.jpg", cover.AzureFullUlr],
   );
   assert.equal(publish(plan.approval).status, 1);
+  assert.equal(approveException(plan.approval).status, 1);
   assert.equal(await readFile(catalog, "utf8"), baseline);
 
-  const result = approveException(plan.approval);
+  const result = approveException(plan.approval, ...options);
   assert.equal(result.status, 0, result.stderr);
   const [published] = JSON.parse(await readFile(catalog)).Years[0].GalleryEvents;
   assert.equal(published.FriendlyName, "Park title");
@@ -440,16 +477,19 @@ test("repair requires a trusted digest, restores the exact published link and le
   const old = {
     Name: "Park",
     FriendlyName: "Original title",
-    Files: [{ AzureLikeFileName: key, AzureFullUlr: link }],
+    Files: [
+      { AzureLikeFileName: key, AzureFullUlr: link },
+      { AzureLikeFileName: "absent.jpg", AzureFullUlr: "/originals/absent.jpg" },
+    ],
   };
   const catalog = path.join(remote, "catalog.json");
   const baseline = JSON.stringify({ Years: [{ Year: 2031, GalleryEvents: [old] }] }, null, 2);
   await writeFile(catalog, baseline);
   await event("Park", [["cover.jpg", "archived bytes"]]);
   const destination = path.join(remote, "originals", publishedKey);
-  assert.deepEqual(JSON.parse(preview().stdout).exceptions, []);
+  assert.deepEqual(JSON.parse(preview("--replace-membership").stdout).exceptions, []);
   const evidence = path.join(source, "trusted.json");
-  const options = ["--original-digests", evidence];
+  const options = ["--original-digests", evidence, "--replace-membership"];
   await writeFile(evidence, JSON.stringify({ [publishedKey]: digest("different photo") }));
   assert.deepEqual(JSON.parse(preview(...options).stdout).exceptions, []);
   await writeFile(evidence, JSON.stringify({ [publishedKey]: digest("archived bytes") }));
@@ -466,4 +506,5 @@ test("repair requires a trusted digest, restores the exact published link and le
   assert.equal(result.status, 0, result.stderr);
   assert.equal(await readFile(destination, "utf8"), "archived bytes");
   assert.equal(await readFile(catalog, "utf8"), baseline);
+  await assert.rejects(readFile(path.join(remote, "originals/absent.jpg")), { code: "ENOENT" });
 });

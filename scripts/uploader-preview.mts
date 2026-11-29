@@ -1,5 +1,6 @@
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
+import { parseArgs } from "node:util";
 import { digest, uploaderStorage, type Observation } from "./uploader-storage.mts";
 
 type Photo = { key: string; original: string };
@@ -11,7 +12,7 @@ type Event<P extends Photo = Photo> = {
   cover: string | null;
   photos: P[];
 };
-type Original = ScannedPhoto & {
+export type Original = ScannedPhoto & {
   action: "create" | "reuse" | "keep" | "restore";
   inputKey?: string;
 };
@@ -68,11 +69,18 @@ function validOriginalKey(key: unknown): key is string {
   );
 }
 
-export function originalDigestsOption(args: string[]) {
-  const [option, filename] = args;
-  if (args.length && (args.length !== 2 || option !== "--original-digests" || !filename))
-    throw new Error("Invalid arguments");
-  return filename;
+export function publicationOptions(args: string[]) {
+  const { values } = parseArgs({
+    args,
+    options: {
+      "original-digests": { type: "string" },
+      "replace-membership": { type: "boolean", default: false },
+    },
+  });
+  return {
+    digestsPath: values["original-digests"],
+    replaceMembership: values["replace-membership"],
+  };
 }
 
 async function trustedDigests(filename: string | undefined) {
@@ -82,11 +90,13 @@ async function trustedDigests(filename: string | undefined) {
   const value: unknown = JSON.parse(await readFile(filename, "utf8"));
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new Error("Invalid original digests");
+
   for (const [key, sha256] of Object.entries(value)) {
     if (!validOriginalKey(key) || typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256))
       throw new Error("Invalid original digest");
     result.set(key, sha256);
   }
+
   return result;
 }
 
@@ -180,25 +190,36 @@ async function compare(
   published: Event[],
   storage: ReturnType<typeof uploaderStorage>,
   digests: Map<string, string>,
+  replaceMembership: boolean,
 ) {
   const additions: Event<ScannedPhoto>[] = [];
   const exceptions: Exception[] = [];
   const findings = [];
   const claimed = new Map<string, { year: number; name: string; original: string }>();
+  const snapshotOwners = new Map<string, Set<string>>();
   const sharedKeys = new Set<string>();
-  const counts = new Map<string, number>();
-  const reads = new Map<string, Observation>();
+  const scanKeyCounts = new Map<string, number>();
+  const observations = new Map<string, Observation>();
 
-  async function observe(key: string, compare = counts.has(key)) {
-    const cached = reads.get(key);
-    if (cached && !(compare && cached.state === "present")) return cached;
-    const observed = await storage.original(key, compare);
-    reads.set(key, observed);
+  async function observe(key: string, verifyBytes = scanKeyCounts.has(key)) {
+    const cached = observations.get(key);
+    if (cached && !(verifyBytes && cached.state === "present")) return cached;
+
+    const observed = await storage.original(key, verifyBytes);
+    observations.set(key, observed);
     return observed;
   }
 
   for (const entry of fresh) {
-    for (const { key } of entry.photos) counts.set(key, (counts.get(key) ?? 0) + 1);
+    for (const { key } of entry.photos) scanKeyCounts.set(key, (scanKeyCounts.get(key) ?? 0) + 1);
+  }
+
+  for (const entry of snapshot) {
+    for (const { key } of entry.photos) {
+      const owners = snapshotOwners.get(key) ?? new Set<string>();
+      owners.add(identity(entry));
+      snapshotOwners.set(key, owners);
+    }
   }
 
   for (const entry of published) {
@@ -232,8 +253,10 @@ async function compare(
     const start = findings.length;
     const matches = published.filter((prior) => identity(prior) === id);
     const existing = matches[0];
-    let blocked = matches.length > 1 || fresh.filter((other) => identity(other) === id).length > 1;
-    if (blocked) findings.push({ kind: "duplicate-identity", ...owner });
+    const ambiguousIdentity =
+      matches.length > 1 || fresh.filter((other) => identity(other) === id).length > 1;
+    let blocked = ambiguousIdentity;
+    if (ambiguousIdentity) findings.push({ kind: "duplicate-identity", ...owner });
 
     const possibleRenames = existing
       ? []
@@ -251,13 +274,32 @@ async function compare(
       const previous = existing?.photos.find((prior) => prior.key === photo.key);
       return previous ? { ...photo, original: previous.original } : photo;
     });
-    const after = metadata({ ...entry, photos });
+    const missingLocally =
+      existing?.photos.filter((prior) => !photos.some(({ key }) => key === prior.key)) ?? [];
+    const preserveMembership = missingLocally.length > 0 && !replaceMembership;
+    if (preserveMembership)
+      findings.push({ kind: "published-photos-absent-locally", ...owner, photos: missingLocally });
+
+    const ordered =
+      existing && preserveMembership
+        ? [
+            ...existing.photos,
+            ...photos.filter((photo) => !existing.photos.some(({ key }) => key === photo.key)),
+          ]
+        : photos;
+    const after = event(
+      entry.year,
+      entry.name,
+      entry.title,
+      ordered.map(({ key, original }) => ({ key, original })),
+    );
     const edited = existing && JSON.stringify(existing) !== JSON.stringify(after);
     if (edited) {
       findings.push({ kind: "published-event-changed", published: existing, scan: after });
-      for (const prior of existing.photos.filter(
-        (photo) => !photos.some(({ key }) => key === photo.key),
-      )) {
+    }
+
+    if (edited && replaceMembership) {
+      for (const prior of missingLocally) {
         const key = linkedKey(prior.original, storage.base);
         const state = key && (await observe(key)).state;
         if (state !== "present" && state !== "verified") {
@@ -267,7 +309,7 @@ async function compare(
       }
     }
 
-    if (existing && !blocked && digests.size) {
+    if (existing && !ambiguousIdentity && digests.size) {
       const restores: Original[] = [];
       for (const prior of existing.photos) {
         const key = linkedKey(prior.original, storage.base);
@@ -277,8 +319,8 @@ async function compare(
           !input ||
           sharedKeys.has(key) ||
           sharedKeys.has(prior.key) ||
-          counts.get(input.key) !== 1 ||
-          (key !== input.key && counts.has(key)) ||
+          scanKeyCounts.get(input.key) !== 1 ||
+          (key !== input.key && scanKeyCounts.has(key)) ||
           input.sha256 !== digests.get(key)
         )
           continue;
@@ -313,12 +355,12 @@ async function compare(
       const samePhoto = existing?.photos.some((prior) => prior.key === key);
       const destination = samePhoto ? linkedKey(photo.original, storage.base) : key;
       if (
-        counts.get(key) !== 1 ||
+        scanKeyCounts.get(key) !== 1 ||
         sharedKeys.has(key) ||
         (claimed.has(key) && !samePhoto) ||
         (destination !== null &&
           destination !== key &&
-          (counts.has(destination) || sharedKeys.has(destination)))
+          (scanKeyCounts.has(destination) || sharedKeys.has(destination)))
       ) {
         findings.push({ kind: "key-collision", ...owner, key });
         blocked = true;
@@ -332,6 +374,14 @@ async function compare(
         else originals.push({ ...photo, action: "create" });
         continue;
       }
+
+      const priorOwners = snapshotOwners.get(key);
+      if (!samePhoto && priorOwners && (priorOwners.size !== 1 || !priorOwners.has(id))) {
+        findings.push({ kind: "key-collision", ...owner, key });
+        blocked = true;
+        continue;
+      }
+
       if (stored.state !== "verified") {
         findings.push({ kind: "original-unknown", ...owner, key });
         blocked = true;
@@ -353,6 +403,7 @@ async function compare(
         );
       }
     }
+
     if (!existing && findings.length === start) additions.push(entry);
     else if (!blocked && (!existing || edited))
       exceptions.push({
@@ -367,7 +418,11 @@ async function compare(
   return { additions, findings, exceptions };
 }
 
-export async function preview(source: string, snapshotPath: string, digestsPath?: string) {
+export async function preview(
+  source: string,
+  snapshotPath: string,
+  options: ReturnType<typeof publicationOptions>,
+) {
   const storage = uploaderStorage();
   const paths = new Map<string, string>();
   const baseline = await storage.catalog();
@@ -386,8 +441,16 @@ export async function preview(source: string, snapshotPath: string, digestsPath?
     if (!fresh.some((other) => identity(other) === identity(prior)))
       snapshotChanges.push({ snapshot: prior, scan: null });
   }
-  const digests = await trustedDigests(digestsPath);
-  const { exceptions, ...comparison } = await compare(fresh, snapshot, published, storage, digests);
+
+  const digests = await trustedDigests(options.digestsPath);
+  const { exceptions, ...comparison } = await compare(
+    fresh,
+    snapshot,
+    published,
+    storage,
+    digests,
+    options.replaceMembership,
+  );
   const report = {
     revision: baseline.revision,
     snapshotChanges,
@@ -396,7 +459,7 @@ export async function preview(source: string, snapshotPath: string, digestsPath?
   const approval = report.additions.length
     ? digest(Buffer.from(JSON.stringify([storage.target, snapshotHash, fresh, report])))
     : null;
-  const approvedExceptions = exceptions.map((exception) => ({
+  const exceptionPlans = exceptions.map((exception) => ({
     ...exception,
     approval: digest(
       Buffer.from(
@@ -405,7 +468,7 @@ export async function preview(source: string, snapshotPath: string, digestsPath?
     ),
   }));
   return {
-    report: { ...report, approval, exceptions: approvedExceptions },
+    report: { ...report, approval, exceptions: exceptionPlans },
     storage,
     paths,
     catalog,
@@ -419,11 +482,7 @@ if (import.meta.main) {
     const [source, snapshot, ...extra] = process.argv.slice(2);
     if (!source || !snapshot) throw new Error("Invalid arguments");
     console.log(
-      JSON.stringify(
-        (await preview(source, snapshot, originalDigestsOption(extra))).report,
-        null,
-        2,
-      ),
+      JSON.stringify((await preview(source, snapshot, publicationOptions(extra))).report, null, 2),
     );
   } catch {
     console.error(
