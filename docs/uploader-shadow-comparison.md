@@ -3,13 +3,16 @@
 Run this check during a normal .NET publication selected by the maintainer.
 Use the same photo folders for both uploaders and keep the files unchanged
 between preview and publication. Keep .NET as the sole writer throughout the
-check. The TypeScript preview uses a separate identity with Storage Blob Data
-Reader access to the published catalog and originals.
+check. Before capturing the baseline, finish active .NET runs and pause all
+other runs until the comparison captures the scheduled publication. The
+TypeScript preview uses a separate identity with Storage Blob Data Reader
+access to the published catalog and originals.
 
 ## Capture the baseline and preview
 
-In a local shell with Node.js 24, Azure CLI, and jq, sign in with the blob reader
-identity. Configure `GALLERY_STORAGE_ACCOUNT_URL`, `GALLERY_CONTAINER`, and
+In a local shell with Node.js 24, Azure CLI, and jq, sign in with the blob
+reader identity. Use a shell and Azure CLI session dedicated to that reader.
+Export `GALLERY_STORAGE_ACCOUNT_URL`, `GALLERY_CONTAINER`, and
 `GALLERY_CATALOG_BLOB` for the preview. Set `account` to the corresponding
 Azure storage account name and `photos` to the legacy uploader's configured
 local gallery root. The commands assume the snapshot is named `_gallery.json`.
@@ -20,9 +23,6 @@ paths, and original links. Keep them out of GitHub, including pull request jobs
 and artifacts. Share only a sanitized summary.
 
 ```sh
-umask 077
-capture=$(mktemp -d)
-
 catalog_etag() {
   az storage blob show --auth-mode login --account-name "$account" \
     --container-name "$GALLERY_CONTAINER" --name "$GALLERY_CATALOG_BLOB" \
@@ -35,10 +35,14 @@ capture_catalog() {
     --if-match "$1" --file "$2" --output none --only-show-errors
 }
 
-before=$(catalog_etag) &&
+umask 077 &&
+  capture=$(mktemp -d) &&
+  before=$(catalog_etag) &&
+  test -n "$before" &&
   capture_catalog "$before" "$capture/before.json" &&
   cp "$photos/_gallery.json" "$capture/snapshot.json" &&
-  env -u GALLERY_FIXTURE_DIR npm run --silent uploader:preview -- \
+  env -u GALLERY_FIXTURE_DIR AZURE_TOKEN_CREDENTIALS=AzureCliCredential \
+    npm run --silent uploader:preview -- \
     "$photos" "$capture/snapshot.json" > "$capture/preview.json" &&
   jq -e --arg before "$before" '.revision == $before' "$capture/preview.json" &&
   test "$(catalog_etag)" = "$before"
@@ -53,9 +57,8 @@ investigate.
 ## Capture the .NET result
 
 Check that `catalog_etag` still returns `"$before"` immediately before the
-operator starts the scheduled .NET run on the same folders. Keep other .NET
-runs paused until the result has been captured. After the operator confirms
-successful publication, run this in the reader shell.
+operator starts the scheduled .NET run on the same folders. After the
+operator confirms successful publication, run this in the reader shell.
 
 ```sh
 after=$(catalog_etag) &&
@@ -74,29 +77,31 @@ lets the diff compare their identities while preserving the order of each
 event's photos. Compare the stored URL strings exactly.
 
 ```sh
-jq -e --slurpfile preview "$capture/preview.json" '
+jq -e --slurpfile preview "$capture/preview.json" \
+  --slurpfile actual "$capture/after.json" '
   def catalog_events:
     [.Years[] | .Year as $year | .GalleryEvents[] |
       {year: $year, name: .Name, photos: [
         .Files[] | {key: .AzureLikeFileName, original: .AzureFullUlr}
       ]}];
 
-  (catalog_events + [
-    $preview[0].additions[] |
-    {year, name, photos: [.photos[] | {key, original}]}
-  ]) | sort_by(.year, .name)
-' "$capture/before.json" > "$capture/expected.json" &&
-  jq -e '
-    [.Years[] | .Year as $year | .GalleryEvents[] |
-      {year: $year, name: .Name, photos: [
-        .Files[] | {key: .AzureLikeFileName, original: .AzureFullUlr}
-      ]}] | sort_by(.year, .name)
-  ' "$capture/after.json" > "$capture/actual.json" &&
-  diff -u "$capture/expected.json" "$capture/actual.json"
+  {
+    expected: (catalog_events + [
+      $preview[0].additions[] |
+      {year, name, photos: [.photos[] | {key, original}]}
+    ] | sort_by(.year, .name)),
+    actual: ($actual[0] | catalog_events | sort_by(.year, .name))
+  }
+' "$capture/before.json" > "$capture/comparison.json" &&
+  jq -e .expected "$capture/comparison.json" > "$capture/expected.json" &&
+  jq -e .actual "$capture/comparison.json" > "$capture/actual.json" &&
+  diff -u "$capture/expected.json" "$capture/actual.json" &&
+  jq -e '.additions | length > 0' "$capture/preview.json"
 ```
 
-Record the date, uploader versions, whether each of the three checks agreed,
-and any discrepancy that needs resolution before handoff. For differing
+An empty diff with no proposed additions is inconclusive. Record the date,
+uploader versions, whether each of the three checks agreed, and any
+discrepancy that needs resolution before handoff. For differing
 original links, check locally whether they resolve to the same blob. A change
 in URL encoding can affect the path a browser requests. Keep the private
 captures only as long as needed for that investigation.
