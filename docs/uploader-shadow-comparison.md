@@ -1,0 +1,117 @@
+# Compare the TypeScript preview with a .NET publication
+
+Run this check during a normal .NET publication selected by the maintainer.
+Use the same photo folders for both uploaders and keep the files unchanged
+between preview and publication. Keep .NET as the sole writer throughout the
+check. The TypeScript preview uses a separate identity with Storage Blob Data
+Reader access to the published catalog and originals.
+
+## Capture the baseline and preview
+
+In a local shell with Node.js 24, Azure CLI, and jq, sign in with the blob reader
+identity. Configure `GALLERY_STORAGE_ACCOUNT_URL`, `GALLERY_CONTAINER`, and
+`GALLERY_CATALOG_BLOB` for the preview. Set `account` to the corresponding
+Azure storage account name and `photos` to the legacy uploader's configured
+local gallery root. The commands assume the snapshot is named `_gallery.json`.
+
+Store the captures in a private temporary directory outside the repository.
+The catalogs, preview, diffs, and diagnostics can contain gallery data, private
+paths, and original links. Keep them out of GitHub, including pull request jobs
+and artifacts. Share only a sanitized summary.
+
+```sh
+umask 077
+capture=$(mktemp -d)
+
+catalog_etag() {
+  az storage blob show --auth-mode login --account-name "$account" \
+    --container-name "$GALLERY_CONTAINER" --name "$GALLERY_CATALOG_BLOB" \
+    --query properties.etag --output tsv --only-show-errors
+}
+
+capture_catalog() {
+  az storage blob download --auth-mode login --account-name "$account" \
+    --container-name "$GALLERY_CONTAINER" --name "$GALLERY_CATALOG_BLOB" \
+    --if-match "$1" --file "$2" --output none --only-show-errors
+}
+
+before=$(catalog_etag) &&
+  capture_catalog "$before" "$capture/before.json" &&
+  cp "$photos/_gallery.json" "$capture/snapshot.json" &&
+  env -u GALLERY_FIXTURE_DIR npm run --silent uploader:preview -- \
+    "$photos" "$capture/snapshot.json" > "$capture/preview.json" &&
+  jq -e --arg before "$before" '.revision == $before' "$capture/preview.json" &&
+  test "$(catalog_etag)" = "$before"
+```
+
+If any command fails, stop and repeat the capture after resolving the issue.
+Review the preview locally, including findings and exceptions. Its
+`additions` are the proposal for routine publication. An event that .NET
+publishes but the preview sends to exception review is a discrepancy to
+investigate.
+
+## Capture the .NET result
+
+Check that `catalog_etag` still returns `"$before"` immediately before the
+operator starts the scheduled .NET run on the same folders. Keep other .NET
+runs paused until the result has been captured. After the operator confirms
+successful publication, run this in the reader shell.
+
+```sh
+after=$(catalog_etag) &&
+  test -n "$after" &&
+  test "$after" != "$before" &&
+  capture_catalog "$after" "$capture/after.json"
+```
+
+A failed capture or an unchanged revision leaves the comparison inconclusive.
+
+## Compare the event identities, photo order and original links
+
+Project the baseline plus the CLI's proposed additions into the same format
+as the catalog .NET actually published. Sorting events by year and exact name
+lets the diff compare their identities while preserving the order of each
+event's photos. Compare the stored URL strings exactly.
+
+```sh
+jq -e --slurpfile preview "$capture/preview.json" '
+  def catalog_events:
+    [.Years[] | .Year as $year | .GalleryEvents[] |
+      {year: $year, name: .Name, photos: [
+        .Files[] | {key: .AzureLikeFileName, original: .AzureFullUlr}
+      ]}];
+
+  (catalog_events + [
+    $preview[0].additions[] |
+    {year, name, photos: [.photos[] | {key, original}]}
+  ]) | sort_by(.year, .name)
+' "$capture/before.json" > "$capture/expected.json" &&
+  jq -e '
+    [.Years[] | .Year as $year | .GalleryEvents[] |
+      {year: $year, name: .Name, photos: [
+        .Files[] | {key: .AzureLikeFileName, original: .AzureFullUlr}
+      ]}] | sort_by(.year, .name)
+  ' "$capture/after.json" > "$capture/actual.json" &&
+  diff -u "$capture/expected.json" "$capture/actual.json"
+```
+
+Record the date, uploader versions, whether each of the three checks agreed,
+and any discrepancy that needs resolution before handoff. For differing
+original links, check locally whether they resolve to the same blob. A change
+in URL encoding can affect the path a browser requests. Keep the private
+captures only as long as needed for that investigation.
+
+## Local rehearsal
+
+On November 29, 2026, the installed .NET 8 scanner and TypeScript preview
+processed the same invented event with an empty local published baseline.
+Both identified `2031 / River`. In the Czech locale, both ordered the first
+three filenames as `h.jpg`, `ch.jpg`, `i.jpg`. In the English (US) locale,
+the .NET scanner put `ch.jpg` before `h.jpg`. The TypeScript preview uses
+Czech collation. The .NET scanner also kept the literal space and `#` in an
+original link, while the TypeScript preview encoded both. A literal `#` is
+interpreted as the start of a URL fragment.
+
+The rehearsal exercised the .NET scan and its JSON output. The comparison
+against a live .NET publication is pending in
+[#35](https://github.com/Votok/pokuk-next/issues/35).
