@@ -74,3 +74,22 @@ Copy the **Tři barvy** URL and try changing just the year to `2030`, then try c
 During an outage, **Zkusit znovu** is an HTML link that opens the same page again. Predict what happens if Blob Storage returns `304 Not Modified` on that retry. The new App Router request renders the Server Component again, and the matching ETag lets it use the parsed catalog already in memory.
 
 In the Network panel, filter for `/previews/` and open an event. The tile markup reserves space before its image loads, and the browser requests `/previews/small/` as tiles approach the viewport. Open a tile to request `/previews/screen/`. Both URLs reach the same App Router handler, which reads the saved size or generates it on first use. Restart the app and open the same preview URL in a fresh browser session. The server can use the saved image even though the browser's cache is empty.
+
+### Preview uploader additions
+
+With Node.js 24, run `npm run uploader:preview -- <event-folder-root> <scan-snapshot.json>`.
+Supply the existing .NET scan snapshot. Each immediate event folder uses the legacy eight-character
+prefix (first four characters are the year), an exact event name, one TXT title marker and ordered
+lowercase `.jpg` files. The first photo supplies the cover.
+
+For local storage set `GALLERY_FIXTURE_DIR` to a directory containing `catalog.json` and
+`originals/`. For Azure set `GALLERY_STORAGE_ACCOUNT_URL`, `GALLERY_CONTAINER` and
+`GALLERY_CATALOG_BLOB` and sign in with a blob reader identity. The connection string configuration
+is also supported. The command reads originals to compare their SHA-256 digests where necessary.
+
+The JSON report lists snapshot changes, routine additions, findings and the reviewed catalog
+revision (Azure ETag or local catalog SHA-256). Each addition includes its ordered destination
+keys, original links and content hashes. A missing event with a similar name, matching title or
+overlapping filenames is flagged for rename review. The command exits unsuccessfully if it cannot
+read the scan, snapshot or catalog baseline. Inspect the report locally because it contains event
+names and original links.
