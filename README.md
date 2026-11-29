@@ -12,7 +12,7 @@ npm run fixture
 GALLERY_FIXTURE_DIR=.fixture npm run dev
 ```
 
-1. Open <http://localhost:3000> and select **Tři barvy** under **2031**. Copy the event URL and open it directly in a fresh tab. Both paths show the **Tři barvy** heading.
+1. Open <http://localhost:3000> and select **Tři barvy** under **2031**. Copy the event URL and open it directly in a fresh tab. Both paths show the **Tři barvy** heading and the year **2031**. **Zpět** restores your spot if you arrived from the homepage. From a fresh tab it opens the homepage. The **Pokuk** wordmark always links to the homepage.
 2. Open the first (yellow) tile, whose file is named `Zlutá 3.jpg`. Use **Další** to advance to the blue photo, then **Originál** to open `/originals/Azurov%C3%A1.jpg`. The catalog puts the yellow photo before the blue one even though their filenames sort the other way.
 3. Return to the event. Use the wheel to zoom, zoom back out, and navigate with the arrow keys. Escape should return focus to the tile that opened the viewer. On a phone, swipe to the next photo and pinch to zoom. The Network panel should show a screen preview when opening a photo, and an original request only after selecting **Originál**.
 4. Open the event with JavaScript disabled. Each tile opens its published original directly.
@@ -69,6 +69,8 @@ Open an event directly, then advance the lightbox with the Network panel open. W
 
 Disable JavaScript and predict the destination before clicking the second tile. The existing HTML anchor still works. [Next.js guide to Server and Client Components](https://nextjs.org/docs/app/getting-started/server-and-client-components)
 
+Try **Zpět** after opening an event from a scrolled homepage, then repeat from a fresh tab. Which click can reuse a browser history entry? A small Client Component handles that click so the browser can restore the old entry’s scroll position. Its HTML link supplies `/` for a direct visit or when JavaScript is disabled. The event page and catalog year still render on the server. [HTML specification on scroll restoration](https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scroll-restoration)
+
 Copy the **Tři barvy** URL and try changing just the year to `2030`, then try changing the uppercase `V` in the `name` parameter to lowercase. Next.js gives the Server Component the decoded name `Výlet & tři` for the original URL. The catalog uses both the year and the exact name to decide which event to show or whether to redirect to the index.
 
 During an outage, **Zkusit znovu** is an HTML link that opens the same page again. Predict what happens if Blob Storage returns `304 Not Modified` on that retry. The new App Router request renders the Server Component again, and the matching ETag lets it use the parsed catalog already in memory.
@@ -77,103 +79,50 @@ In the Network panel, filter for `/previews/` and open an event. The tile markup
 
 ## TypeScript uploader
 
-### Try a publication locally
+**Why use it?** The .NET uploader scans the photo folders, saves `_gallery.json`,
+and uploads new events in one run. The TypeScript uploader uses the same folders
+and existing `_gallery.json`, but lets you review the batch before anything is
+written. It verifies the photos before making the whole batch visible in the gallery.
 
-Use Node.js 24 and run the following from the repository root. The demo uses
-generated photos and local storage. Production write access stays with the .NET
-uploader until the handoff.
+The TypeScript uploader now publishes to Azure after
+[the writer handoff](https://github.com/Votok/pokuk-next/issues/36). To try both
+steps locally, set `GALLERY_FIXTURE_DIR` to a disposable directory, run `npm run fixture`,
+and point the commands at a photo folder outside that directory.
 
-1. Create a disposable published gallery and a folder for one new event.
-
-   ```sh
-   demo_dir=$(mktemp -d)
-   export GALLERY_FIXTURE_DIR="$demo_dir/published"
-   npm run fixture
-   mkdir -p "$demo_dir/source/20310404River"
-   touch "$demo_dir/source/20310404River/00River walk.txt"
-   cp "$GALLERY_FIXTURE_DIR/originals/Azurová.jpg" "$demo_dir/source/20310404River/01-bank.jpg"
-   printf '%s\n' '{"Years":[]}' > "$demo_dir/scan-snapshot.json"
-   ```
-
-2. Preview the scan. Check the event, cover, ordered photos, original URLs and
-   findings. The top-level `approval` covers the whole `additions` list.
+1. **Preview.** With Node.js 24, set `photos` to the folder containing your event
+   folders. The command compares the current files with the saved .NET scan and
+   the published gallery. Check `additions` and `findings`. An `approval` of `null`
+   means there is no routine batch to publish.
 
    ```sh
-   npm run uploader:preview -- "$demo_dir/source" "$demo_dir/scan-snapshot.json"
+   photos="/path/to/your/gallery"
+   npm run uploader:preview -- "$photos" "$photos/_gallery.json"
    ```
 
-3. Copy the approval value from the preview and use it in place of
-   `PASTE_APPROVAL_HERE`. The CLI verifies the originals before updating the
-   catalog. Run preview again to confirm that River is already published.
+2. **Publish.** Copy the top-level `approval` from the preview in place of
+   `PASTE_APPROVAL_HERE`. It approves the whole `additions` list.
 
    ```sh
-   npm run uploader:publish -- "$demo_dir/source" "$demo_dir/scan-snapshot.json" --approve PASTE_APPROVAL_HERE
-   npm run uploader:preview -- "$demo_dir/source" "$demo_dir/scan-snapshot.json"
+   npm run uploader:publish -- "$photos" "$photos/_gallery.json" --approve PASTE_APPROVAL_HERE
    ```
 
-The same preview can compare a real folder and its .NET scan snapshot with a
-published catalog using read-only access. Production writer handoff is tracked in #36.
-
-### Preview uploader additions
-
-With Node.js 24, run `npm run uploader:preview -- <event-folder-root> <scan-snapshot.json>`.
-Supply the existing .NET scan snapshot. Each immediate event folder uses the legacy eight-character
-prefix (first four characters are the year), an exact event name, one TXT title marker and ordered
-lowercase `.jpg` files. The first photo supplies the cover.
-
-For local storage set `GALLERY_FIXTURE_DIR` to a directory containing `catalog.json` and
-`originals/`. For Azure set `GALLERY_STORAGE_ACCOUNT_URL`, `GALLERY_CONTAINER` and
-`GALLERY_CATALOG_BLOB` and sign in with a blob reader identity. The connection string configuration
-is also supported. The command reads originals to compare their SHA-256 digests where necessary.
-
-The JSON report lists snapshot changes, routine additions, findings and the reviewed catalog
-revision (Azure ETag or local catalog SHA-256). Each addition includes its ordered destination
-keys, original links and content hashes. A missing event with a similar name, matching title or
-overlapping filenames is flagged for rename review. The command exits unsuccessfully if it cannot
-read the scan, snapshot or catalog baseline. Inspect the report locally because it contains event
-names and original links.
-
-### Publish a reviewed batch
-
-Review the preview's entire `additions` list, including photo order, destinations and hashes.
-To approve that batch, copy its `approval` value and run
-`npm run uploader:publish -- <event-folder-root> <scan-snapshot.json> --approve <approval>`
-with the same storage configuration. A null approval means there are no routine additions.
-The CLI checks the approval against a fresh preview, creates the originals, reads them back,
-then replaces the catalog only if its reviewed revision still matches.
-
-The gallery's Server Components read that catalog when a visitor opens a page. Until the
-catalog update succeeds, both the index and event routes see the previous publication.
 After an interruption, rerun the same publish command with the original approval.
 Keep the `.uploader-<approval>.json` file beside the scan snapshot for the retry.
 The CLI reuses originals it can verify were created by that plan. If the catalog
 already matches the full approved result, it confirms success without another
 write. Run a fresh preview if the inputs or catalog changed.
 
-Local fixture publishers coordinate catalog replacement through `catalog.json.lock`. Run fixture
-resets and manual edits while publishers are stopped. If a process dies while holding the lock,
-confirm all fixture publishers have stopped before removing the leftover lock directory.
+If a local fixture process dies during the catalog update, confirm every
+fixture publisher has stopped before removing the leftover `catalog.json.lock`
+directory, then retry the original command.
 
-### Approve a publication exception
+For Azure, set `GALLERY_STORAGE_ACCOUNT_URL`, `GALLERY_CONTAINER` and
+`GALLERY_CATALOG_BLOB`. Use a blob reader identity for preview and the approved
+writer identity for publication.
 
-The preview's `exceptions` list provides a separate approval for each reported operation. Review
-the exact event before and after, including the ordered photos and cover, and check each original
-action. Approving a possible rename confirms that the scanned event should be published under
-its new identity while the previous event stays published. By default, an edit with photos
-absent locally keeps the published order and adds any new photos at the end. To deliberately
-remove photos from the listing, pass `--replace-membership` to preview and publish and review
-the resulting sequence. The blobs and direct links stay in place. If an original slated for
-removal is missing or unreadable, resolve its link before approving the edit. Reuse a stored
-original only for the same logical photo, after the CLI verifies matching SHA-256 digests.
-
-To repair a broken original, supply `--original-digests <trusted.json>` to the preview. The file
-is a JSON object mapping the decoded published blob key to its lowercase SHA-256 digest. Use
-digests recorded from known-good originals or independently authenticated copies. A digest
-generated from the proposed replacement alone cannot establish the original's identity. The
-preview offers a repair when a scanned photo matches the trusted digest and the published key is
-missing. The repair restores that key without changing the catalog.
-
-Apply the selected exception with
-`npm run uploader:publish -- <event-folder-root> <scan-snapshot.json> --approve-exception <approval>`.
-For a repair, also pass the same `--original-digests <trusted.json>` option. Preview again after
-applying each exception to review any remaining operations against the current state.
+For an edit, possible rename, reuse, or repair, review the relevant entry in
+`exceptions` and publish with `--approve-exception` and that entry's token. Photos
+missing from your local folders stay published by default. To deliberately take
+photos out of the listing, use `--replace-membership` in both commands. To repair
+a broken original, use `--original-digests /path/to/trusted.json` in both commands.
+That file maps published blob keys to SHA-256 digests from known-good originals.

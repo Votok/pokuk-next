@@ -9,7 +9,11 @@ export default async function Index() {
 
   return (
     <>
-      <h1>Pokuk</h1>
+      <h1>
+        <a className="wordmark" href="/">
+          Pokuk
+        </a>
+      </h1>
       {years.map(({ year, events }) => (
         <section key={year}>
           <h2>{year}</h2>

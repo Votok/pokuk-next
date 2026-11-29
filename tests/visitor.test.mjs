@@ -93,6 +93,7 @@ test("browse years, open empty events and resolve exact shared event URLs", asyn
   assert.equal(await empty.locator("img").count(), 0);
   await empty.click();
   assert.equal(await page.getByRole("heading", { level: 1 }).textContent(), "Zcela prázdné album");
+  assert.ok(await page.getByText("2031", { exact: true }).isVisible());
   assert.ok(await page.getByText("0 fotek", { exact: true }).isVisible());
   assert.ok(await page.getByText("Bez nahledu").isVisible());
   await page.getByRole("link", { name: "Zpět" }).click();
@@ -122,6 +123,45 @@ test("browse years, open empty events and resolve exact shared event URLs", asyn
     await page.waitForURL(base + "/");
     assert.equal(await page.getByRole("heading", { level: 1 }).textContent(), "Pokuk");
   }
+});
+
+test("return to the same homepage scroll position or go home from a shared event", async (t) => {
+  const { dir, start } = await gallery(t);
+  const catalog = path.join(dir, "catalog.json");
+  const data = JSON.parse(await readFile(catalog, "utf8"));
+  for (let i = 1; i <= 20; i++) {
+    data.Years[0].GalleryEvents.push({ Name: `Extra ${i}`, FriendlyName: `Album ${i}`, Files: [] });
+  }
+  await writeFile(catalog, JSON.stringify(data));
+
+  const base = await start();
+  const browser = await browserFor(t);
+  const page = await browser.newPage({ viewport: { width: 390, height: 650 } });
+  const homeLink = page.getByRole("link", { name: "Pokuk", exact: true });
+  const back = page.getByRole("link", { name: "Zpět", exact: true });
+
+  await page.goto(base);
+  assert.equal(await homeLink.getAttribute("href"), "/");
+  const card = page.getByRole("link", { name: /Minulý výlet/ });
+  await card.scrollIntoViewIfNeeded();
+  const scrollY = await page.evaluate(() => window.scrollY);
+  assert.ok(scrollY > 0);
+  await card.click();
+  assert.ok(await page.getByText("2030", { exact: true }).isVisible());
+  await back.click();
+  await page.waitForURL(base + "/");
+  await page.waitForFunction((saved) => window.scrollY === saved, scrollY);
+
+  await page.goto(base + currentEvent);
+  await back.click();
+  await page.waitForURL(base + "/");
+  assert.equal(await page.evaluate(() => window.scrollY), 0);
+
+  await page.goto(base + currentEvent);
+  await homeLink.focus();
+  await page.keyboard.press("Enter");
+  await page.waitForURL(base + "/");
+  assert.equal(await page.evaluate(() => window.scrollY), 0);
 });
 
 test("share, browse, zoom, retry one photo and open a published original", async (t) => {

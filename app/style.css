@@ -39,6 +39,23 @@ a {
   color: inherit;
   text-underline-offset: 0.2em;
 }
+.wordmark {
+  text-decoration: none;
+}
+.wordmark:hover {
+  text-decoration: underline;
+}
+.event-navigation {
+  display: flex;
+  align-items: baseline;
+  gap: 1.25rem;
+}
+.event-navigation .wordmark {
+  font:
+    bold 1.5rem "Iowan Old Style",
+    Georgia,
+    serif;
+}
 .card {
   text-decoration: none;
 }

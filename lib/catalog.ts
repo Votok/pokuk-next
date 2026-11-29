@@ -53,9 +53,10 @@ export const findEvent = cache(
   async (year: string | string[] | undefined, name: string | string[] | undefined) => {
     const years = await openCatalog();
     if (!years) return null;
-    return years
-      .find((entry) => String(entry.year) === year)
-      ?.events.find((entry) => entry.name === name);
+
+    const group = years.find((entry) => String(entry.year) === year);
+    const event = group?.events.find((entry) => entry.name === name);
+    if (group && event) return { ...event, year: group.year };
   },
 );
 

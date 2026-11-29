@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation";
 import { findEvent } from "../../lib/catalog";
 import { Unavailable } from "../unavailable";
+import { BackLink } from "./back-link";
 import { Grid } from "./grid";
 
 async function lookup(props: PageProps<"/event">) {
@@ -26,8 +27,14 @@ export default async function Event(props: PageProps<"/event">) {
 
   return (
     <>
-      <a href="/">Zpět</a>
+      <div className="event-navigation">
+        <a className="wordmark" href="/">
+          Pokuk
+        </a>
+        <BackLink />
+      </div>
       <h1>{event.title}</h1>
+      <p>{event.year}</p>
       <p>{event.photos.length} fotek</p>
       {event.photos.length ? (
         <Grid title={event.title} photos={event.photos} />
