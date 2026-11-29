@@ -1,26 +1,28 @@
 # Hand off the Azure gallery writer
 
-Use this checklist for [#36](https://github.com/Votok/pokuk-next/issues/36).
-The [approved comparison](uploader-shadow-comparison.md#approved-handoff-evidence)
-reserves the staged collection for the first TypeScript publication. The
-[interruption test](../tests/uploader-preview.test.mjs) establishes that a stopped
-batch stays unpublished, the same approval can resume it, and the previous
-original still serves the same bytes. Verify Azure access separately.
+The staged collection is reserved for the first TypeScript publication.
+[Handoff ticket #36](https://github.com/Votok/pokuk-next/issues/36) · [Approved comparison](uploader-shadow-comparison.md#approved-handoff-evidence)
+
+The local release test confirms that an interrupted batch stays unpublished,
+the same approval can resume it, and the previous original still serves the
+same bytes. The handoff also requires live Azure access checks.
+[Interruption test](../tests/uploader-preview.test.mjs)
 
 ## Transfer write access
 
 1. Confirm that active .NET runs have finished and pause new runs. With read-only
-   access, save the current catalog and ETag privately. Select an existing event
-   and record an original link and the SHA-256 of the bytes it serves. Use the
-   staged collection and its saved scan for a fresh CLI preview. Check the ETag,
-   additions, ordered photo destinations, findings, and exceptions before
-   the operator approves the batch.
-2. Identify the credential used by the deployed .NET uploader and its other
+   access, save the current catalog and ETag privately. Open an existing event
+   through both gallery readers and record an original link and the SHA-256 of
+   the bytes it serves. Use the staged collection and its saved scan for a fresh
+   CLI preview. Check the ETag, additions, ordered photo destinations, findings,
+   and exceptions before the operator approves the batch.
+2. Identify the credential used by the .NET uploader and its other
    consumers. The legacy reference configurations share an account key between
    the uploader and the reader. If the live settings share it too, move the
-   reader to read-only access and verify that it still opens the existing event
-   before revoking the old credential. Account key rotation also revokes SAS
-   tokens signed with that key. [Azure storage account keys](https://learn.microsoft.com/en-us/azure/storage/common/storage-account-keys-manage)
+   reader to read-only access. Use a fresh legacy app process to verify that
+   it reads the catalog and opens the existing event before revoking the old
+   credential. Account key rotation also revokes SAS tokens signed with that
+   key. [Azure storage account keys](https://learn.microsoft.com/en-us/azure/storage/common/storage-account-keys-manage)
 3. Revoke the .NET writer's access. Verify denial using its old credential and
    an unused probe key. An upload that succeeds or fails for a reason other than
    authorization leaves the handoff incomplete. Use a non-gallery probe key
@@ -35,6 +37,7 @@ original still serves the same bytes. Verify Azure access separately.
 Publish the freshly reviewed batch with `npm run uploader:publish` and the
 operator's approval. Check that the approved additions appear together, in the
 reviewed photo order, and that the rest of the catalog matches the baseline.
+Start a fresh legacy app process because it caches the catalog until restart.
 Open the new and existing events from both the legacy .NET and Next.js indexes.
 Follow original links from each reader. Check a new original against the
 reviewed file's SHA-256 and the existing original against the baseline URL and
