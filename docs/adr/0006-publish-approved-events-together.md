@@ -20,4 +20,10 @@ publication, recovery from interruption, and preservation of existing events
 and original links. The maintainer can pause uploads while repairing the CLI.
 Visitors continue to use the last valid catalog during that pause.
 
+For this handoff, the maintainer accepted a read-only Azure preview compared
+with the legacy scan output as the evidence in [#35](https://github.com/Votok/pokuk-next/issues/35).
+The pending collection is reserved for the first live TypeScript publication.
+The [comparison record](../uploader-shadow-comparison.md#approved-handoff-evidence)
+documents the result.
+
 The maintainer approved the [publication protocol and uploader cutover](https://github.com/Votok/pokuk-next/issues/10#issuecomment-7101192006).

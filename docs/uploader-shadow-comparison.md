@@ -117,6 +117,22 @@ Czech collation. The .NET scanner also kept the literal space and `#` in an
 original link, while the TypeScript preview encoded both. A literal `#` is
 interpreted as the start of a URL fragment.
 
-The rehearsal exercised the .NET scan and its JSON output. The comparison
-against a live .NET publication is pending in
-[#35](https://github.com/Votok/pokuk-next/issues/35).
+## Approved handoff evidence
+
+The maintainer approved using a read-only Azure preview and the legacy
+.NET scan as the comparison for [#35](https://github.com/Votok/pokuk-next/issues/35).
+This reserves the only pending collection for the first live TypeScript
+publication under [#36](https://github.com/Votok/pokuk-next/issues/36).
+
+Both tools scanned the same staged copy of the pending collection. The
+TypeScript preview checked the published Azure baseline with a short-lived
+read-only credential. The catalog revision matched before and after the
+preview. It proposed one routine addition and reported zero exceptions or
+findings.
+
+The legacy scan and the preview agreed on event identity, title, ordered
+photo keys, and original blob destinations. Some URL strings differed in
+encoding. Comparing the host, decoded path, query, and fragment confirmed
+that each pair targeted the same blob. The legacy output used for this
+comparison came from its local scanner. The first live write and checks
+through both gallery readers are part of #36.
