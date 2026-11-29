@@ -4,13 +4,12 @@ import { preview, scan } from "./uploader-preview.mts";
 import { digest } from "./uploader-storage.mts";
 
 async function publish(source: string, snapshotPath: string, approval: string) {
-  const { report, storage, paths, baseline, fresh, snapshotHash } = await preview(
+  const { report, storage, paths, catalog, fresh, snapshotHash } = await preview(
     source,
     snapshotPath,
   );
   if (report.approval !== approval) throw new Error("Approval changed");
 
-  const catalog = JSON.parse(baseline.bytes.toString("utf8").replace(/^\uFEFF/, ""));
   for (const entry of report.additions) {
     const files = [];
     for (const photo of entry.photos) {
@@ -26,7 +25,7 @@ async function publish(source: string, snapshotPath: string, approval: string) {
       });
     }
 
-    let year = catalog.Years.find((row: { Year: number }) => row.Year === entry.year);
+    let year = catalog.Years.find((row) => row.Year === entry.year);
     if (!year) {
       year = { Year: entry.year, GalleryEvents: [] };
       catalog.Years.push(year);
@@ -41,6 +40,7 @@ async function publish(source: string, snapshotPath: string, approval: string) {
         throw new Error("Original verification failed");
     }
   }
+
   const current = await scan(source, storage.base, new Map());
   if (JSON.stringify(current) !== JSON.stringify(fresh)) throw new Error("Input changed");
 

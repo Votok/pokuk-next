@@ -107,3 +107,7 @@ The gallery's Server Components read that catalog when a visitor opens a page. U
 catalog update succeeds, both the index and event routes see the previous publication.
 An interrupted batch can leave unreferenced originals. Inspect a fresh preview after a
 failure. Keep Azure write access with the .NET uploader until the handoff in issue #30.
+
+Local fixture publishers coordinate catalog replacement through `catalog.json.lock`. Run fixture
+resets and manual edits while publishers are stopped. If a process dies while holding the lock,
+confirm all fixture publishers have stopped before removing the leftover lock directory.

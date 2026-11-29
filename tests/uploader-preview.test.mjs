@@ -313,3 +313,36 @@ test("a competing catalog revision wins after the batch originals are uploaded a
   assert.deepEqual(catalogConditions, ['"reviewed"']);
   assert.equal(catalog, competing);
 });
+
+test("a local photo with a key the catalog cannot read is withheld", async (t) => {
+  const { event, preview } = await setup(t);
+  await event("River", [["bad\\key.jpg", "photo"]]);
+  const report = JSON.parse(preview().stdout);
+  assert.equal(report.approval, null);
+  assert.equal(report.findings[0].kind, "invalid-original-key");
+});
+
+test("an interruption after the first original leaves the full batch unpublished", async (t) => {
+  const { event, preview, source, snapshot, remote, empty } = await setup(t);
+  await event("Forest", [["tree.jpg", "tree"]]);
+  await event("River", [["bank.jpg", "bank"]]);
+  const { approval } = JSON.parse(preview().stdout);
+  const first = path.join(remote, "originals/2031_Forest_tree.jpg");
+  const result = spawnSync(
+    process.execPath,
+    [
+      "--permission",
+      "--allow-fs-read=*",
+      "--allow-fs-write=" + first,
+      "scripts/uploader-publish.mts",
+      source,
+      snapshot,
+      "--approve",
+      approval,
+    ],
+    { env: { ...process.env, GALLERY_FIXTURE_DIR: remote }, encoding: "utf8" },
+  );
+  assert.equal(result.status, 1);
+  assert.equal(await readFile(first, "utf8"), "tree");
+  assert.equal(await readFile(path.join(remote, "catalog.json"), "utf8"), empty);
+});

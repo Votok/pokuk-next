@@ -44,7 +44,17 @@ export async function scan(source: string, base: string, paths: Map<string, stri
   );
 }
 
-function parseCatalog(bytes: Buffer) {
+function validOriginalKey(key: unknown): key is string {
+  return (
+    typeof key === "string" && key.length > 0 && !/[/\\]/.test(key) && key !== "." && key !== ".."
+  );
+}
+
+type CatalogFile = { AzureLikeFileName: string; AzureFullUlr: string; FileName?: string };
+type CatalogAlbum = { Name: string; FriendlyName: string; Files: CatalogFile[] };
+type Catalog = { Years: { Year: number; GalleryEvents: CatalogAlbum[] }[] };
+
+function parseCatalog(bytes: Buffer): { catalog: Catalog; events: Event[] } {
   const result: Event[] = [];
   const catalog = JSON.parse(bytes.toString("utf8").replace(/^\uFEFF/, ""));
   if (!Array.isArray(catalog.Years)) throw new Error("Invalid catalog");
@@ -61,13 +71,7 @@ function parseCatalog(bytes: Buffer) {
       const photos = album.Files.map(
         (file: { AzureLikeFileName: string; AzureFullUlr: string }) => {
           const key = file.AzureLikeFileName;
-          if (
-            typeof key !== "string" ||
-            !key ||
-            /[/\\]/.test(key) ||
-            [".", ".."].includes(key) ||
-            typeof file.AzureFullUlr !== "string"
-          )
+          if (!validOriginalKey(key) || typeof file.AzureFullUlr !== "string")
             throw new Error("Invalid original");
           return { key, original: file.AzureFullUlr };
         },
@@ -75,7 +79,7 @@ function parseCatalog(bytes: Buffer) {
       result.push(event(row.Year, album.Name, album.FriendlyName, photos));
     }
   }
-  return result;
+  return { catalog, events: result };
 }
 
 function metadata(entry: Event) {
@@ -124,7 +128,7 @@ function linkedKey(original: string, base: string) {
     if (url.origin !== container.origin || !url.pathname.startsWith(container.pathname))
       return null;
     const key = decodeURIComponent(url.pathname.slice(container.pathname.length));
-    return key && !/[/\\]/.test(key) && key !== "." && key !== ".." ? key : null;
+    return validOriginalKey(key) ? key : null;
   } catch {
     return null;
   }
@@ -199,6 +203,10 @@ async function compare(
     }
     for (const photo of entry.photos) {
       const { key, sha256 } = photo;
+      if (!validOriginalKey(key)) {
+        findings.push({ kind: "invalid-original-key", ...owner, key });
+        continue;
+      }
       const samePhoto = existing?.photos.some(
         (prior) => prior.key === key && linkedKey(prior.original, storage.base) === key,
       );
@@ -231,10 +239,10 @@ export async function preview(source: string, snapshotPath: string) {
   const storage = uploaderStorage();
   const paths = new Map<string, string>();
   const baseline = await storage.catalog();
-  const published = parseCatalog(baseline.bytes);
+  const { catalog, events: published } = parseCatalog(baseline.bytes);
   const snapshotBytes = await readFile(snapshotPath);
   const snapshotHash = digest(snapshotBytes);
-  const snapshot = parseCatalog(snapshotBytes);
+  const { events: snapshot } = parseCatalog(snapshotBytes);
   const fresh = await scan(source, storage.base, paths);
   const snapshotChanges = [];
   for (const entry of fresh) {
@@ -254,7 +262,7 @@ export async function preview(source: string, snapshotPath: string) {
   const approval = report.additions.length
     ? digest(Buffer.from(JSON.stringify([storage.target, snapshotHash, fresh, report])))
     : null;
-  return { report: { ...report, approval }, storage, paths, baseline, fresh, snapshotHash };
+  return { report: { ...report, approval }, storage, paths, catalog, fresh, snapshotHash };
 }
 
 if (import.meta.main) {
