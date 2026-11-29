@@ -16,13 +16,11 @@ same bytes. The handoff also requires live Azure access checks.
    the bytes it serves. Use the staged collection and its saved scan for a fresh
    CLI preview. Check the ETag, additions, ordered photo destinations, findings,
    and exceptions before the operator approves the batch.
-2. Identify the credential used by the .NET uploader and its other
-   consumers. The legacy reference configurations share an account key between
-   the uploader and the reader. If the live settings share it too, move the
-   reader to read-only access. Use a fresh legacy app process to verify that
-   it reads the catalog and opens the existing event before revoking the old
-   credential. Account key rotation also revokes SAS tokens signed with that
-   key. [Azure storage account keys](https://learn.microsoft.com/en-us/azure/storage/common/storage-account-keys-manage)
+2. Identify the credential used by the .NET uploader and its other consumers.
+   If the reader uses that credential, move it to read-only access. Use a
+   fresh legacy app process to verify that it reads the catalog and opens the
+   existing event before revoking the old credential. Account key rotation
+   also revokes SAS tokens signed with that key. [Azure storage account keys](https://learn.microsoft.com/en-us/azure/storage/common/storage-account-keys-manage)
 3. Revoke the .NET writer's access. Verify denial using its old credential and
    an unused probe key. An upload that succeeds or fails for a reason other than
    authorization leaves the handoff incomplete. Use a non-gallery probe key
