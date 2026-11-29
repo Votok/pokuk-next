@@ -1,7 +1,7 @@
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { makePlan, planApproval } from "./uploader-plan.mts";
+import { eventMetadata, makePlan, planApproval } from "./uploader-plan.mts";
 import { digest, uploaderStorage, type Observation } from "./uploader-storage.mts";
 
 type Photo = { key: string; original: string };
@@ -33,7 +33,7 @@ function identity(entry: Pick<Event, "year" | "name">) {
   return JSON.stringify([entry.year, entry.name]);
 }
 
-export async function scan(source: string, base: string, paths: Map<string, string>) {
+async function scan(source: string, base: string, paths: Map<string, string>) {
   const events = [];
   for (const folder of await readdir(source, { withFileTypes: true })) {
     if (!folder.isDirectory()) continue;
@@ -84,7 +84,7 @@ export function publicationOptions(args: string[]) {
   };
 }
 
-export async function trustedDigests(filename: string | undefined) {
+async function trustedDigests(filename: string | undefined) {
   const result = new Map<string, string>();
   if (!filename) return result;
 
@@ -105,7 +105,7 @@ type CatalogFile = { AzureLikeFileName: string; AzureFullUlr: string; FileName?:
 type CatalogAlbum = { Name: string; FriendlyName: string; Files: CatalogFile[] };
 export type Catalog = { Years: { Year: number; GalleryEvents: CatalogAlbum[] }[] };
 
-export function parseCatalog(bytes: Buffer): { catalog: Catalog; events: Event[] } {
+function parseCatalog(bytes: Buffer): { catalog: Catalog; events: Event[] } {
   const result: Event[] = [];
   const catalog = JSON.parse(bytes.toString("utf8").replace(/^\uFEFF/, ""));
   if (!Array.isArray(catalog.Years)) throw new Error("Invalid catalog");
@@ -133,12 +133,8 @@ export function parseCatalog(bytes: Buffer): { catalog: Catalog; events: Event[]
   return { catalog, events: result };
 }
 
-function metadata(entry: Event) {
-  return { ...entry, photos: entry.photos.map(({ key, original }) => ({ key, original })) };
-}
-
 function comparableMetadata(entry: Event) {
-  const value = metadata(entry);
+  const value = eventMetadata(entry);
   for (const photo of value.photos) {
     try {
       const url = new URL(photo.original, "https://fixture.invalid");
@@ -419,32 +415,47 @@ async function compare(
   return { additions, findings, exceptions };
 }
 
+export async function publicationInputs(
+  source: string,
+  snapshotPath: string,
+  originalBase: string,
+  options: ReturnType<typeof publicationOptions>,
+) {
+  const snapshotBytes = await readFile(snapshotPath);
+  const snapshotHash = digest(snapshotBytes);
+
+  const paths = new Map<string, string>();
+  const fresh = await scan(source, originalBase, paths);
+  const digests = await trustedDigests(options.digestsPath);
+
+  return { snapshotBytes, snapshotHash, paths, fresh, digests, options };
+}
+
 export async function publicationContext(
   source: string,
   snapshotPath: string,
   options: ReturnType<typeof publicationOptions>,
 ) {
   const storage = uploaderStorage();
-  const paths = new Map<string, string>();
   const baseline = await storage.catalog();
   const { catalog, events: published } = parseCatalog(baseline.bytes);
-  const snapshotBytes = await readFile(snapshotPath);
-  const snapshotHash = digest(snapshotBytes);
+
+  const { snapshotBytes, ...inputs } = await publicationInputs(
+    source,
+    snapshotPath,
+    storage.base,
+    options,
+  );
   const { events: snapshot } = parseCatalog(snapshotBytes);
-  const fresh = await scan(source, storage.base, paths);
-  const digests = await trustedDigests(options.digestsPath);
 
   return {
     storage,
     revision: baseline.revision,
+    catalogHash: digest(baseline.bytes),
     catalog,
     published,
-    paths,
-    fresh,
     snapshot,
-    snapshotHash,
-    digests,
-    options,
+    ...inputs,
   };
 }
 
@@ -454,7 +465,7 @@ export async function reviewPublication(context: Awaited<ReturnType<typeof publi
   for (const entry of fresh) {
     const prior = snapshot.find((other) => identity(other) === identity(entry));
     if (!prior || comparableMetadata(prior) !== comparableMetadata(entry))
-      snapshotChanges.push({ snapshot: prior ?? null, scan: metadata(entry) });
+      snapshotChanges.push({ snapshot: prior ?? null, scan: eventMetadata(entry) });
   }
   for (const prior of snapshot) {
     if (!fresh.some((other) => identity(other) === identity(prior)))
@@ -506,17 +517,9 @@ if (import.meta.main) {
   try {
     const [source, snapshot, ...extra] = process.argv.slice(2);
     if (!source || !snapshot) throw new Error("Invalid arguments");
-    console.log(
-      JSON.stringify(
-        (
-          await reviewPublication(
-            await publicationContext(source, snapshot, publicationOptions(extra)),
-          )
-        ).report,
-        null,
-        2,
-      ),
-    );
+    const context = await publicationContext(source, snapshot, publicationOptions(extra));
+    const { report } = await reviewPublication(context);
+    console.log(JSON.stringify(report, null, 2));
   } catch {
     console.error(
       "Preview unavailable. Check the source folder, scan snapshot and published catalog. No plan generated.",

@@ -364,7 +364,7 @@ async function interruptBatch(fixture) {
 
 test("the same approval resumes an interrupted batch and preserves the older original link", async (t) => {
   const fixture = await setup(t);
-  const { publish, remote } = fixture;
+  const { publish, remote, source } = fixture;
   const catalogPath = path.join(remote, "catalog.json");
   const oldLink = "/originals/archive.jpg";
   await writeFile(path.join(remote, oldLink), "older photo");
@@ -379,6 +379,12 @@ test("the same approval resumes an interrupted batch and preserves the older ori
   const interrupted = JSON.parse(await readFile(catalogPath));
   assert.deepEqual(interrupted.Years[0].GalleryEvents, [prior]);
 
+  const bank = path.join(source, "20310101River/bank.jpg");
+  await writeFile(bank, "changed");
+  assert.equal(publish(approval).status, 1);
+  assert.deepEqual(JSON.parse(await readFile(catalogPath)), interrupted);
+  await writeFile(bank, "bank");
+
   const resumed = publish(approval);
   assert.equal(resumed.status, 0, resumed.stderr);
   const published = JSON.parse(await readFile(catalogPath));
@@ -390,6 +396,12 @@ test("the same approval resumes an interrupted batch and preserves the older ori
   const confirmed = restrictedPublish(fixture, approval);
   assert.equal(confirmed.status, 0, confirmed.stderr);
   assert.deepEqual(JSON.parse(confirmed.stdout), JSON.parse(resumed.stdout));
+
+  published.Years.push({ Year: 2032, GalleryEvents: [] });
+  const competing = JSON.stringify(published);
+  await writeFile(catalogPath, competing);
+  assert.equal(publish(approval).status, 1);
+  assert.equal(await readFile(catalogPath, "utf8"), competing);
 });
 
 test("the saved approval cannot reuse identical bytes without proof of creation", async (t) => {

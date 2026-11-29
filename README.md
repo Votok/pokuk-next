@@ -112,8 +112,7 @@ uploader until the handoff.
    ```
 
 The same preview can compare a real folder and its .NET scan snapshot with a
-published catalog using read-only access. Retry under the original approval
-and the production writer handoff are still tracked in #34 and #36.
+published catalog using read-only access. Production writer handoff is tracked in #36.
 
 ### Preview uploader additions
 
@@ -145,8 +144,11 @@ then replaces the catalog only if its reviewed revision still matches.
 
 The gallery's Server Components read that catalog when a visitor opens a page. Until the
 catalog update succeeds, both the index and event routes see the previous publication.
-An interrupted batch can leave unreferenced originals. Inspect a fresh preview after a
-failure. Keep Azure write access with the .NET uploader until the handoff in issue #30.
+After an interruption, rerun the same publish command with the original approval.
+Keep the `.uploader-<approval>.json` file beside the scan snapshot for the retry.
+The CLI reuses originals it can verify were created by that plan. If the catalog
+already matches the full approved result, it confirms success without another
+write. Run a fresh preview if the inputs or catalog changed.
 
 Local fixture publishers coordinate catalog replacement through `catalog.json.lock`. Run fixture
 resets and manual edits while publishers are stopped. If a process dies while holding the lock,

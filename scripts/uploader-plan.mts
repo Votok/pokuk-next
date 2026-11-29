@@ -14,10 +14,15 @@ type PublicationPlan = {
   changes: Event[];
   originals: Original[];
   reviewHash: string;
+  resultHash: string | null;
 };
 
 function hash(value: unknown) {
   return digest(Buffer.from(JSON.stringify(value)));
+}
+
+export function eventMetadata(entry: Event) {
+  return { ...entry, photos: entry.photos.map(({ key, original }) => ({ key, original })) };
 }
 
 export function inputHash({
@@ -41,12 +46,13 @@ export function makePlan(
     revision: context.revision,
     inputs: inputHash(context),
     kind,
-    changes: changes.map((entry) => ({
-      ...entry,
-      photos: entry.photos.map(({ key, original }) => ({ key, original })),
-    })),
+    changes: changes.map(eventMetadata),
     originals,
     reviewHash: hash(review),
+    resultHash:
+      kind === "restore"
+        ? null
+        : digest(serializeCatalogWithChanges(context.catalog, changes, context.paths)),
   };
 }
 
@@ -81,7 +87,13 @@ export async function savePlan(file: string, plan: PublicationPlan) {
   }
 }
 
-export function catalogWithChanges(catalog: Catalog, changes: Event[], paths: Map<string, string>) {
+export function serializeCatalogWithChanges(
+  baseline: Catalog,
+  changes: Event[],
+  paths: Map<string, string>,
+) {
+  const catalog = structuredClone(baseline);
+
   for (const entry of changes) {
     const years = catalog.Years.filter((row) => row.Year === entry.year);
     const album = years
@@ -112,13 +124,4 @@ export function catalogWithChanges(catalog: Catalog, changes: Event[], paths: Ma
   }
 
   return Buffer.from(JSON.stringify(catalog));
-}
-
-export function containsChanges(published: Event[], changes: Event[]) {
-  return changes.every((entry) => {
-    const matches = published.filter(
-      ({ year, name }) => year === entry.year && name === entry.name,
-    );
-    return matches.length === 1 && JSON.stringify(matches[0]) === JSON.stringify(entry);
-  });
 }

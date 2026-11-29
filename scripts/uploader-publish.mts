@@ -1,19 +1,17 @@
 import { readFile } from "node:fs/promises";
 import {
-  catalogWithChanges,
-  containsChanges,
   inputHash,
   planApproval,
   planPath,
   readPlan,
   savePlan,
+  serializeCatalogWithChanges,
 } from "./uploader-plan.mts";
 import {
   publicationContext,
+  publicationInputs,
   publicationOptions,
   reviewPublication,
-  scan,
-  trustedDigests,
   type Original,
 } from "./uploader-preview.mts";
 import { digest, type Observation } from "./uploader-storage.mts";
@@ -38,7 +36,7 @@ async function publish(
   options: ReturnType<typeof publicationOptions>,
 ) {
   const context = await publicationContext(source, snapshotPath, options);
-  const { storage, revision, published, paths, catalog } = context;
+  const { storage, revision, catalogHash, paths, catalog } = context;
   const file = planPath(snapshotPath, approval);
   let plan = await readPlan(file, approval);
   if (!plan) {
@@ -49,7 +47,7 @@ async function publish(
     await savePlan(file, plan);
   }
 
-  const { changes, originals, kind, inputs } = plan;
+  const { changes, originals, kind, inputs, resultHash } = plan;
   if (
     exceptionApproval !== (kind !== "batch") ||
     plan.target !== storage.target ||
@@ -67,23 +65,24 @@ async function publish(
   }
 
   async function verifyInputs() {
-    const fresh = await scan(source, storage.base, new Map());
-    const snapshotHash = digest(await readFile(snapshotPath));
-    const digests = await trustedDigests(options.digestsPath);
-    if (inputHash({ fresh, snapshotHash, digests, options }) !== inputs)
-      throw new Error("Input changed");
+    const current = await publicationInputs(source, snapshotPath, storage.base, options);
+    if (inputHash(current) !== inputs) throw new Error("Input changed");
   }
 
   if (revision !== plan.revision) {
-    if (kind === "restore" || !containsChanges(published, changes))
-      throw new Error("Catalog changed");
+    if (catalogHash !== resultHash) throw new Error("Catalog changed");
+
     await verifyOriginals();
     await verifyInputs();
+
     if ((await storage.catalog()).revision !== revision) throw new Error("Catalog changed");
     return result;
   }
 
-  const nextCatalog = kind === "restore" ? null : catalogWithChanges(catalog, changes, paths);
+  const nextCatalog =
+    kind === "restore" ? null : serializeCatalogWithChanges(catalog, changes, paths);
+  if (nextCatalog && digest(nextCatalog) !== resultHash) throw new Error("Catalog plan changed");
+
   for (const photo of originals) {
     if (!createsOriginal(photo)) continue;
 
@@ -111,7 +110,10 @@ async function publish(
     await storage.replaceCatalog(revision, nextCatalog);
   } catch (error) {
     const current = await storage.catalog();
-    if (current.revision === revision || !current.bytes.equals(nextCatalog)) throw error;
+    if (current.revision === revision || digest(current.bytes) !== resultHash) throw error;
+
+    await verifyOriginals();
+    await verifyInputs();
   }
   return result;
 }
