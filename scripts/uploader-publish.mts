@@ -27,6 +27,7 @@ async function publish(
     report.additions.flatMap((entry) =>
       entry.photos.map<Original>((photo) => ({ ...photo, action: "create" })),
     );
+
   for (const photo of originals) {
     const file = paths.get(photo.inputKey ?? photo.key);
     if (!file) throw new Error("Missing input");
@@ -59,6 +60,7 @@ async function publish(
     const album = years
       .flatMap((row) => row.GalleryEvents)
       .find((event) => event.Name === entry.name);
+
     const files = entry.photos.map((photo) => {
       const prior = album?.Files.find((file) => file.AzureLikeFileName === photo.key);
       if (prior) return prior;
