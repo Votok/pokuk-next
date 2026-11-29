@@ -4,6 +4,9 @@ import path from "node:path";
 import { DefaultAzureCredential } from "@azure/identity";
 import { BlobServiceClient, RestError } from "@azure/storage-blob";
 
+type Observation =
+  { state: "verified"; sha256: string } | { state: "present" | "missing" | "unknown" };
+
 type Photo = { key: string; original: string; sha256?: string };
 type Event = { year: number; name: string; title: string; cover: string | null; photos: Photo[] };
 
@@ -26,13 +29,16 @@ function previewStorage() {
         const bytes = await readFile(path.join(dir, "catalog.json"));
         return { bytes, revision: digest(bytes) };
       },
-      async original(key: string, compare: boolean) {
+
+      async original(key: string, compare: boolean): Promise<Observation> {
         const file = path.join(dir, "originals", key);
         try {
-          if (compare) return digest(await readFile(file));
-          return (await stat(file)).isFile() ? "present" : "unknown";
+          if (compare) return { state: "verified", sha256: digest(await readFile(file)) };
+          return { state: (await stat(file)).isFile() ? "present" : "unknown" };
         } catch (error) {
-          return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unknown";
+          return {
+            state: (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unknown",
+          };
         }
       },
     };
@@ -53,17 +59,21 @@ function previewStorage() {
       for await (const chunk of response.readableStreamBody) chunks.push(Buffer.from(chunk));
       return { bytes: Buffer.concat(chunks), revision: response.etag };
     },
-    async original(key: string, compare: boolean) {
+
+    async original(key: string, compare: boolean): Promise<Observation> {
       const blob = container.getBlobClient(key);
       try {
-        if (compare) return digest(await blob.downloadToBuffer());
+        if (compare) return { state: "verified", sha256: digest(await blob.downloadToBuffer()) };
         await blob.getProperties();
-        return "present";
+        return { state: "present" };
       } catch (error) {
-        return error instanceof RestError &&
-          (error.response?.headers.get("x-ms-error-code") ?? error.code) === "BlobNotFound"
-          ? "missing"
-          : "unknown";
+        return {
+          state:
+            error instanceof RestError &&
+            (error.response?.headers.get("x-ms-error-code") ?? error.code) === "BlobNotFound"
+              ? "missing"
+              : "unknown",
+        };
       }
     },
   };
@@ -143,6 +153,23 @@ function metadata(entry: Event) {
   return { ...entry, photos: entry.photos.map(({ key, original }) => ({ key, original })) };
 }
 
+function comparableMetadata(entry: Event) {
+  const value = metadata(entry);
+  for (const photo of value.photos) {
+    try {
+      const url = new URL(photo.original, "https://fixture.invalid");
+      url.pathname = url.pathname
+        .split("/")
+        .map((segment) => encodeURIComponent(decodeURIComponent(segment)))
+        .join("/");
+      photo.original = url.href;
+    } catch {
+      // Preserve malformed URLs verbatim so the operator can see the difference.
+    }
+  }
+  return JSON.stringify(value);
+}
+
 function filenames(entry: Event) {
   const prefix = entry.year + "_" + entry.name + "_";
   return entry.photos.map((photo) =>
@@ -162,12 +189,16 @@ function possibleRename(candidate: Event, prior: Event) {
 }
 
 function linkedKey(original: string, base: string) {
-  const container = new URL(base, "https://fixture.invalid");
-  const url = new URL(original, container);
-  if (url.origin !== container.origin || !url.pathname.startsWith(container.pathname) || url.search)
+  try {
+    const container = new URL(base, "https://fixture.invalid");
+    const url = new URL(original, container);
+    if (url.origin !== container.origin || !url.pathname.startsWith(container.pathname))
+      return null;
+    const key = decodeURIComponent(url.pathname.slice(container.pathname.length));
+    return key && !/[/\\]/.test(key) && key !== "." && key !== ".." ? key : null;
+  } catch {
     return null;
-  const key = decodeURIComponent(url.pathname.slice(container.pathname.length));
-  return key && !/[/\\]/.test(key) && key !== "." && key !== ".." ? key : null;
+  }
 }
 
 async function compare(
@@ -178,22 +209,33 @@ async function compare(
 ) {
   const additions: Event[] = [];
   const findings = [];
-  const claimed = new Set<string>();
+  const claimed = new Map<string, { year: number; name: string; original: string }>();
   const counts = new Map<string, number>();
-  const reads = new Map<string, string>();
+  const reads = new Map<string, Observation>();
+
+  async function observe(key: string) {
+    const cached = reads.get(key);
+    if (cached) return cached;
+    const observed = await storage.original(key, counts.has(key));
+    reads.set(key, observed);
+    return observed;
+  }
+
   for (const entry of fresh) {
     for (const { key } of entry.photos) counts.set(key, (counts.get(key) ?? 0) + 1);
   }
 
   for (const entry of published) {
     for (const photo of entry.photos) {
-      claimed.add(photo.key);
       const key = linkedKey(photo.original, storage.base);
-      if (key) {
-        claimed.add(key);
-        if (!reads.has(key)) reads.set(key, await storage.original(key, counts.has(key)));
+      const owner = { year: entry.year, name: entry.name, original: photo.original };
+      for (const destination of new Set(key ? [key, photo.key] : [photo.key])) {
+        const previous = claimed.get(destination);
+        if (previous)
+          findings.push({ kind: "key-collision", key: destination, owners: [previous, owner] });
+        else claimed.set(destination, owner);
       }
-      const state = key ? reads.get(key) : "unknown";
+      const state = key ? (await observe(key)).state : "unknown";
       if (state === "missing" || state === "unknown")
         findings.push({
           kind: state === "missing" ? "broken-link" : "original-unknown",
@@ -214,7 +256,7 @@ async function compare(
     const existing = published.find((prior) => identity(prior) === id);
     if (fresh.filter((other) => identity(other) === id).length > 1)
       findings.push({ kind: "duplicate-identity", ...owner });
-    if (existing && JSON.stringify(metadata(entry)) !== JSON.stringify(existing)) {
+    if (existing && comparableMetadata(entry) !== comparableMetadata(existing)) {
       findings.push({ kind: "published-event-changed", published: existing, scan: entry });
     }
     if (!existing) {
@@ -236,22 +278,17 @@ async function compare(
         continue;
       }
 
-      if (!reads.has(key)) reads.set(key, await storage.original(key, true));
-      const stored = reads.get(key);
-      if (stored === "missing") continue;
-      if (stored === "unknown" || stored !== sha256 || !samePhoto) {
-        const kind =
-          stored === "unknown"
-            ? "original-unknown"
-            : stored !== sha256
-              ? "content-conflict"
-              : "reuse-requires-approval";
+      const stored = await observe(key);
+      if (stored.state === "missing") continue;
+      if (stored.state !== "verified") {
+        findings.push({ kind: "original-unknown", ...owner, key });
+      } else if (stored.sha256 !== sha256 || !samePhoto) {
         findings.push({
-          kind,
+          kind: stored.sha256 !== sha256 ? "content-conflict" : "reuse-requires-approval",
           ...owner,
           key,
           localSha256: sha256,
-          storedSha256: stored === "unknown" ? null : stored,
+          storedSha256: stored.sha256,
         });
       }
     }
@@ -270,7 +307,7 @@ async function preview(source: string, snapshotPath: string) {
   const snapshotChanges = [];
   for (const entry of fresh) {
     const prior = snapshot.find((other) => identity(other) === identity(entry));
-    if (JSON.stringify(prior) !== JSON.stringify(metadata(entry)))
+    if (!prior || comparableMetadata(prior) !== comparableMetadata(entry))
       snapshotChanges.push({ snapshot: prior ?? null, scan: metadata(entry) });
   }
   for (const prior of snapshot) {

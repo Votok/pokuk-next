@@ -119,3 +119,52 @@ test("preview withholds collisions, renames, edits, occupied and unreadable keys
   await writeFile(path.join(remote, "catalog.json"), "{}");
   assert.equal(preview().status, 1);
 });
+
+test("published URLs reserve their destination even when the stored key differs", async (t) => {
+  const { event, preview, remote } = await setup(t);
+  await event("Walk", [["new.jpg", "new"]]);
+  await writeFile(
+    path.join(remote, "catalog.json"),
+    JSON.stringify({
+      Years: [
+        {
+          Year: 2031,
+          GalleryEvents: [
+            {
+              Name: "Prior",
+              FriendlyName: "Earlier",
+              Files: [
+                {
+                  AzureLikeFileName: "old.jpg",
+                  AzureFullUlr: "/originals/2031_Walk_new.jpg?download=1",
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  const report = JSON.parse(preview().stdout);
+  assert.equal(report.additions.length, 0);
+  assert.ok(report.findings.some((item) => item.kind === "key-collision"));
+});
+
+test("equivalent legacy URLs preserve metadata and shared published keys surface collisions", async (t) => {
+  const { event, preview, remote, snapshot } = await setup(t);
+  await event("Park", [["výlet 01.jpg", "same"]]);
+  const key = "2031_Park_výlet 01.jpg";
+  await writeFile(path.join(remote, "originals", key), "same");
+  const album = {
+    Name: "Park",
+    FriendlyName: "Park title",
+    Files: [{ AzureLikeFileName: key, AzureFullUlr: "/originals/" + key }],
+  };
+  const catalog = (albums) => JSON.stringify({ Years: [{ Year: 2031, GalleryEvents: albums }] });
+  await writeFile(snapshot, catalog([album]));
+  await writeFile(path.join(remote, "catalog.json"), catalog([album, { ...album, Name: "Other" }]));
+  const report = JSON.parse(preview().stdout);
+  assert.deepEqual(report.snapshotChanges, []);
+  assert.ok(!report.findings.some((item) => item.kind === "published-event-changed"));
+  assert.ok(report.findings.some((item) => item.kind === "key-collision"));
+});
