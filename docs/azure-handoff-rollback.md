@@ -20,10 +20,8 @@ confirmed the serving revision and the Guatemala photo journey.
 | Recovery | `pokuk-gallery--live-929142d` is available for revision rollback. The [legacy B1 URL](https://pokuk.azurewebsites.net/) remains the initial fallback. |
 | Handoff tickets | [#25](https://github.com/Votok/pokuk-next/issues/25) and [#29](https://github.com/Votok/pokuk-next/issues/29) are closed |
 
-Azure lists no custom hostname on the live app. Public DNS returned
-`NXDOMAIN` for `pokuk.eu` and `www.pokuk.eu` during this check. A shorter
-HTTPS bookmark requires control of the chosen domain's DNS and a
-[custom domain binding on Container Apps](https://learn.microsoft.com/en-us/azure/container-apps/custom-domains-managed-certificates).
+The live app uses its Azure-managed hostname. The shorter App Service
+bookmark is covered by the [bookmark cutover](#bookmark-cutover-and-recovery).
 
 ## Public check on November 24, 2026
 
@@ -73,12 +71,10 @@ override. App Service lists `WEBSITE_NODE_DEFAULT_VERSION` as the only app
 setting, no connection strings, and no managed identity. The legacy app
 reads its catalog and storage connection from `appsettings.json`.
 
-The app requires HTTPS and lists `pokuk.azurewebsites.net`, `pokuk.eu`,
-and `www.pokuk.eu` as visitor hostnames. The two custom names did not
-resolve during verification and have no enabled App Service TLS binding.
-The verified visitor endpoint is `https://pokuk.azurewebsites.net/`, an
-Azure-managed hostname bound to B1. It remains the initial fallback when
-the Container Apps hostname becomes the new bookmark.
+At the initial handoff, the app required HTTPS and served visitors at
+`https://pokuk.azurewebsites.net/`, an Azure-managed hostname on B1. The
+retired custom names did not resolve during verification. The B1 reader
+was the initial fallback for the move to the Container Apps hostname.
 
 ## Recovery files
 
@@ -240,3 +236,32 @@ settings per revision. Ingress routing and secret values belong to the
 app. This lets a rollback restore the previous container configuration
 and route traffic back to it using the same bookmark.
 [Microsoft's revision documentation](https://learn.microsoft.com/en-us/azure/container-apps/revisions)
+
+## Bookmark cutover and recovery
+
+[Issue #37](https://github.com/Votok/pokuk-next/issues/37) records the
+rollback rehearsal, App Service cutover and final verification. The existing
+App Service `pokuk` retains the exact Azure-managed HTTPS hostname. Its
+[IIS configuration](../deploy/azure-bookmark/web.config) serves a
+non-cacheable 302 at the homepage and returns 404 for other paths. The
+deployed legacy code and reader settings stay in place for recovery.
+
+For a Next.js release regression, follow
+[Recover a subsequent release](#recover-a-subsequent-release) and run the
+visitor check through the old bookmark as well as the stable URL. The
+App Service redirect points to stable ingress, so it follows the selected
+Container Apps revision without a change to IIS.
+
+For a bookmark or F1 quota failure, scale the same App Service plan back
+to B1 and verify the HTTPS redirect. If the legacy reader itself is
+needed, restore the saved `web.config` using the
+[Kudu file API](https://github.com/projectkudu/kudu/wiki/rest-api#vfs).
+Check the current configuration and use its ETag when replacing it. The
+owner-only `legacy-reader-before-bookmark-37` folder in the Mac's private
+Pokuk recovery directory holds the verified configuration, the live
+deployed ZIP and the post-handoff App Service settings. If the files or
+settings need repair, verify them against the saved digests before
+restoring the package and the current read-only reader settings. Verify
+the legacy HTTPS homepage, an event and its original link before relying
+on the restored reader. The original recovery baseline predates the
+writer handoff and uses an older reader configuration.
