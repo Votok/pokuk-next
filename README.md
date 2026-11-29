@@ -93,3 +93,17 @@ keys, original links and content hashes. A missing event with a similar name, ma
 overlapping filenames is flagged for rename review. The command exits unsuccessfully if it cannot
 read the scan, snapshot or catalog baseline. Inspect the report locally because it contains event
 names and original links.
+
+### Publish a reviewed batch
+
+Review the preview's entire `additions` list, including photo order, destinations and hashes.
+To approve that batch, copy its `approval` value and run
+`npm run uploader:publish -- <event-folder-root> <scan-snapshot.json> --approve <approval>`
+with the same storage configuration. A null approval means there are no routine additions.
+The CLI checks the approval against a fresh preview, creates the originals, reads them back,
+then replaces the catalog only if its reviewed revision still matches.
+
+The gallery's Server Components read that catalog when a visitor opens a page. Until the
+catalog update succeeds, both the index and event routes see the previous publication.
+An interrupted batch can leave unreferenced originals. Inspect a fresh preview after a
+failure. Keep Azure write access with the .NET uploader until the handoff in issue #30.

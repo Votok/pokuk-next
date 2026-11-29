@@ -1,83 +1,9 @@
-import { createHash } from "node:crypto";
-import { readFile, readdir, stat } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
-import { DefaultAzureCredential } from "@azure/identity";
-import { BlobServiceClient, RestError } from "@azure/storage-blob";
-
-type Observation =
-  { state: "verified"; sha256: string } | { state: "present" | "missing" | "unknown" };
+import { digest, uploaderStorage, type Observation } from "./uploader-storage.mts";
 
 type Photo = { key: string; original: string; sha256?: string };
 type Event = { year: number; name: string; title: string; cover: string | null; photos: Photo[] };
-
-function digest(bytes: Buffer) {
-  return createHash("sha256").update(bytes).digest("hex");
-}
-
-function required(name: string) {
-  const value = process.env[name];
-  if (!value) throw new Error("Missing storage configuration");
-  return value;
-}
-
-function previewStorage() {
-  const dir = process.env.GALLERY_FIXTURE_DIR;
-  if (dir)
-    return {
-      base: "/originals/",
-      async catalog() {
-        const bytes = await readFile(path.join(dir, "catalog.json"));
-        return { bytes, revision: digest(bytes) };
-      },
-
-      async original(key: string, compare: boolean): Promise<Observation> {
-        const file = path.join(dir, "originals", key);
-        try {
-          if (compare) return { state: "verified", sha256: digest(await readFile(file)) };
-          return { state: (await stat(file)).isFile() ? "present" : "unknown" };
-        } catch (error) {
-          return {
-            state: (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unknown",
-          };
-        }
-      },
-    };
-
-  const account = process.env.GALLERY_STORAGE_ACCOUNT_URL;
-  const service = account
-    ? new BlobServiceClient(account, new DefaultAzureCredential())
-    : BlobServiceClient.fromConnectionString(required("AZURE_STORAGE_CONNECTION_STRING"));
-  const container = service.getContainerClient(required("GALLERY_CONTAINER"));
-  const base = new URL(container.url);
-  base.search = "";
-  return {
-    base: base.href + "/",
-    async catalog() {
-      const response = await container.getBlobClient(required("GALLERY_CATALOG_BLOB")).download();
-      if (!response.etag || !response.readableStreamBody) throw new Error("Missing baseline");
-      const chunks = [];
-      for await (const chunk of response.readableStreamBody) chunks.push(Buffer.from(chunk));
-      return { bytes: Buffer.concat(chunks), revision: response.etag };
-    },
-
-    async original(key: string, compare: boolean): Promise<Observation> {
-      const blob = container.getBlobClient(key);
-      try {
-        if (compare) return { state: "verified", sha256: digest(await blob.downloadToBuffer()) };
-        await blob.getProperties();
-        return { state: "present" };
-      } catch (error) {
-        return {
-          state:
-            error instanceof RestError &&
-            (error.response?.headers.get("x-ms-error-code") ?? error.code) === "BlobNotFound"
-              ? "missing"
-              : "unknown",
-        };
-      }
-    },
-  };
-}
 
 function event(year: number, name: string, title: string, photos: Photo[]): Event {
   return { year, name, title, cover: photos[0]?.key ?? null, photos };
@@ -87,7 +13,7 @@ function identity(entry: Event) {
   return JSON.stringify([entry.year, entry.name]);
 }
 
-async function scan(source: string, base: string) {
+export async function scan(source: string, base: string, paths: Map<string, string>) {
   const events = [];
   for (const folder of await readdir(source, { withFileTypes: true })) {
     if (!folder.isDirectory()) continue;
@@ -104,6 +30,7 @@ async function scan(source: string, base: string) {
     const photos = [];
     for (const filename of files.filter((file) => file.endsWith(".jpg"))) {
       const key = year + "_" + name + "_" + filename;
+      paths.set(key, path.join(dir, filename));
       photos.push({
         key,
         original: base + encodeURIComponent(key),
@@ -112,7 +39,9 @@ async function scan(source: string, base: string) {
     }
     events.push(event(year, name, titles[0].slice(2, -4), photos));
   }
-  return events;
+  return events.sort((a, b) =>
+    identity(a) < identity(b) ? -1 : identity(a) > identity(b) ? 1 : 0,
+  );
 }
 
 function parseCatalog(bytes: Buffer) {
@@ -205,7 +134,7 @@ async function compare(
   fresh: Event[],
   snapshot: Event[],
   published: Event[],
-  storage: ReturnType<typeof previewStorage>,
+  storage: ReturnType<typeof uploaderStorage>,
 ) {
   const additions: Event[] = [];
   const findings = [];
@@ -298,12 +227,15 @@ async function compare(
   return { additions, findings };
 }
 
-async function preview(source: string, snapshotPath: string) {
-  const storage = previewStorage();
+export async function preview(source: string, snapshotPath: string) {
+  const storage = uploaderStorage();
+  const paths = new Map<string, string>();
   const baseline = await storage.catalog();
   const published = parseCatalog(baseline.bytes);
-  const snapshot = parseCatalog(await readFile(snapshotPath));
-  const fresh = await scan(source, storage.base);
+  const snapshotBytes = await readFile(snapshotPath);
+  const snapshotHash = digest(snapshotBytes);
+  const snapshot = parseCatalog(snapshotBytes);
+  const fresh = await scan(source, storage.base, paths);
   const snapshotChanges = [];
   for (const entry of fresh) {
     const prior = snapshot.find((other) => identity(other) === identity(entry));
@@ -314,20 +246,26 @@ async function preview(source: string, snapshotPath: string) {
     if (!fresh.some((other) => identity(other) === identity(prior)))
       snapshotChanges.push({ snapshot: prior, scan: null });
   }
-  return {
+  const report = {
     revision: baseline.revision,
     snapshotChanges,
     ...(await compare(fresh, snapshot, published, storage)),
   };
+  const approval = report.additions.length
+    ? digest(Buffer.from(JSON.stringify([storage.target, snapshotHash, fresh, report])))
+    : null;
+  return { report: { ...report, approval }, storage, paths, baseline, fresh, snapshotHash };
 }
 
-try {
-  const [source, snapshot] = process.argv.slice(2);
-  if (!source || !snapshot || process.argv.length !== 4) throw new Error("Invalid arguments");
-  console.log(JSON.stringify(await preview(source, snapshot), null, 2));
-} catch {
-  console.error(
-    "Preview unavailable. Check the source folder, scan snapshot and published catalog. No plan generated.",
-  );
-  process.exitCode = 1;
+if (import.meta.main) {
+  try {
+    const [source, snapshot, ...extra] = process.argv.slice(2);
+    if (!source || !snapshot || extra.length) throw new Error("Invalid arguments");
+    console.log(JSON.stringify((await preview(source, snapshot)).report, null, 2));
+  } catch {
+    console.error(
+      "Preview unavailable. Check the source folder, scan snapshot and published catalog. No plan generated.",
+    );
+    process.exitCode = 1;
+  }
 }

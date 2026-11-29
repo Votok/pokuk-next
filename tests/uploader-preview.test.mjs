@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
+import { serveLocally } from "./gallery-server.mjs";
 
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
@@ -27,14 +29,26 @@ async function setup(t) {
     for (const [filename, bytes] of files) await writeFile(path.join(dir, filename), bytes);
   }
 
-  function preview() {
-    return spawnSync(process.execPath, ["scripts/uploader-preview.mts", source, snapshot], {
-      env: { ...process.env, GALLERY_FIXTURE_DIR: remote },
-      encoding: "utf8",
-    });
+  function run(command, ...args) {
+    return spawnSync(
+      process.execPath,
+      ["scripts/uploader-" + command + ".mts", source, snapshot, ...args],
+      {
+        env: { ...process.env, GALLERY_FIXTURE_DIR: remote },
+        encoding: "utf8",
+      },
+    );
   }
 
-  return { event, preview, snapshot, remote, empty };
+  return {
+    event,
+    preview: () => run("preview"),
+    publish: (token) => run("publish", "--approve", token),
+    source,
+    snapshot,
+    remote,
+    empty,
+  };
 }
 
 test("preview shows the exact routine addition against the reviewed revision without saving a scan", async (t) => {
@@ -167,4 +181,135 @@ test("equivalent legacy URLs preserve metadata and shared published keys surface
   assert.deepEqual(report.snapshotChanges, []);
   assert.ok(!report.findings.some((item) => item.kind === "published-event-changed"));
   assert.ok(report.findings.some((item) => item.kind === "key-collision"));
+});
+
+test("one approval publishes two additions and preserves older links and catalog fields", async (t) => {
+  const { event, preview, publish, remote } = await setup(t);
+  const prior = {
+    Name: "Prior",
+    FriendlyName: "Earlier",
+    Files: [{ AzureLikeFileName: "archive.jpg", AzureFullUlr: "/originals/archive.jpg" }],
+    Legacy: true,
+  };
+  const catalogPath = path.join(remote, "catalog.json");
+  await writeFile(
+    catalogPath,
+    JSON.stringify({ Years: [{ Year: 2031, GalleryEvents: [prior] }], Legacy: 42 }),
+  );
+  await writeFile(path.join(remote, "originals/archive.jpg"), "archive");
+  await event("River", [
+    ["02.jpg", "last"],
+    ["01.jpg", "first"],
+  ]);
+  await event("Forest", [["tree.jpg", "tree"]]);
+  const { approval } = JSON.parse(preview().stdout);
+  assert.match(approval, /^[a-f0-9]{64}$/);
+  const result = publish(approval);
+  assert.equal(result.status, 0, result.stderr);
+  const catalog = JSON.parse(await readFile(catalogPath));
+  assert.equal(catalog.Legacy, 42);
+  const [old, forest, river] = catalog.Years[0].GalleryEvents;
+  assert.deepEqual(old, prior);
+  assert.deepEqual([forest.Name, river.Name], ["Forest", "River"]);
+  for (const [album, expected] of [
+    [old, ["archive"]],
+    [forest, ["tree"]],
+    [river, ["first", "last"]],
+  ]) {
+    const contents = await Promise.all(
+      album.Files.map((file) =>
+        readFile(path.join(remote, decodeURIComponent(file.AzureFullUlr)), "utf8"),
+      ),
+    );
+    assert.deepEqual(contents, expected);
+  }
+});
+
+test("a changed source photo or catalog invalidates approval before originals are written", async (t) => {
+  const { event, preview, publish, source, remote, empty } = await setup(t);
+  await event("River", [["a.jpg", "first"]]);
+  const { approval } = JSON.parse(preview().stdout);
+  const photo = path.join(source, "20310101River/a.jpg");
+  const catalog = path.join(remote, "catalog.json");
+  await writeFile(photo, "other");
+  assert.equal(publish(approval).status, 1);
+  assert.equal(await readFile(catalog, "utf8"), empty);
+  await writeFile(photo, "first");
+  const competing = '{"Years":[{"Year":2032,"GalleryEvents":[]}]}';
+  await writeFile(catalog, competing);
+  assert.equal(publish(approval).status, 1);
+  assert.equal(await readFile(catalog, "utf8"), competing);
+  await assert.rejects(readFile(path.join(remote, "originals/2031_River_a.jpg")), {
+    code: "ENOENT",
+  });
+});
+
+test("a competing catalog revision wins after the batch originals are uploaded and verified", async (t) => {
+  const { event, source, snapshot } = await setup(t);
+  await event("Forest", [["tree.jpg", "tree"]]);
+  await event("River", [["bank.jpg", "bank"]]);
+  let catalog = '{"Years":[]}';
+  let revision = '"reviewed"';
+  const competing = '{"Years":[{"Year":2033,"GalleryEvents":[]}]}';
+  const originals = new Map();
+  const verified = [];
+  const catalogConditions = [];
+  const endpoint = await serveLocally(t, async (request, response) => {
+    const key = new URL(request.url, "http://localhost").pathname.split("/").pop();
+    const isCatalog = key === "catalog.json";
+    if (request.method === "PUT") {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      if (isCatalog) {
+        catalogConditions.push(request.headers["if-match"]);
+        if (request.headers["if-match"] !== revision) {
+          response.writeHead(412, { "x-ms-error-code": "ConditionNotMet" }).end();
+          return;
+        }
+        catalog = Buffer.concat(chunks).toString();
+      } else {
+        assert.equal(request.headers["if-none-match"], "*");
+        originals.set(key, Buffer.concat(chunks));
+        catalog = competing;
+        revision = '"competing"';
+      }
+      response.writeHead(201).end();
+      return;
+    }
+    const bytes = isCatalog ? Buffer.from(catalog) : originals.get(key);
+    if (!bytes) {
+      response.writeHead(404, { "x-ms-error-code": "BlobNotFound" }).end();
+      return;
+    }
+    if (!isCatalog && request.method === "GET") verified.push(key);
+    const headers = { etag: revision, "content-length": bytes.length };
+    if (request.headers["x-ms-range"])
+      response.writeHead(206, {
+        ...headers,
+        "content-range": `bytes 0-${bytes.length - 1}/${bytes.length}`,
+      });
+    else response.writeHead(200, headers);
+    response.end(bytes);
+  });
+
+  const env = {
+    ...process.env,
+    GALLERY_FIXTURE_DIR: "",
+    GALLERY_STORAGE_ACCOUNT_URL: "",
+    GALLERY_CONTAINER: "gallery",
+    GALLERY_CATALOG_BLOB: "catalog.json",
+    AZURE_STORAGE_CONNECTION_STRING: `BlobEndpoint=${endpoint}/account;AccountName=account;SharedAccessSignature=sp=rcw&sig=invented`,
+  };
+  const run = (command, ...args) =>
+    promisify(execFile)(
+      process.execPath,
+      ["scripts/uploader-" + command + ".mts", source, snapshot, ...args],
+      { env },
+    );
+  const { approval } = JSON.parse((await run("preview")).stdout);
+  assert.ok(approval);
+  await assert.rejects(run("publish", "--approve", approval), { code: 1 });
+  assert.deepEqual(verified, ["2031_Forest_tree.jpg", "2031_River_bank.jpg"]);
+  assert.deepEqual(catalogConditions, ['"reviewed"']);
+  assert.equal(catalog, competing);
 });
